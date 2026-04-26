@@ -35,6 +35,7 @@
 #include "solarisfixes.h"
 #include "rio.h"
 #include "atomicvar.h"
+#include "hashtable.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -930,6 +931,7 @@ typedef struct redisDb {
     unsigned long expires_cursor; /* Cursor of the active expire cycle. */
     list *defrag_later;         /* List of key names to attempt to defrag one by one, gradually. */
     clusterSlotToKeyMapping *slots_to_keys; /* Array of slots to keys. Only used in cluster mode (db 0). */
+    dict *slot_index;       /* Cluster slot membership (dictEntry chain bridge) */
 } redisDb;
 
 /* forward declaration for functions ctx */
@@ -2327,7 +2329,7 @@ typedef struct {
     robj *subject;
     int encoding;
     int ii; /* intset iterator */
-    dictIterator *di;
+    hashtableIterator *hashtable_iterator;
 } setTypeIterator;
 
 /* Structure to hold hash iteration abstraction. Note that iteration over

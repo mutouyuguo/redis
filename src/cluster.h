@@ -395,6 +395,8 @@ int clusterSendModuleMessageToTarget(const char *target, uint64_t module_id, uin
 void clusterPropagatePublish(robj *channel, robj *message, int sharded);
 unsigned int keyHashSlot(char *key, int keylen);
 void slotToKeyAddEntry(dictEntry *entry, redisDb *db);
+void slotToKeyAddKey(sds key, redisDb *db);
+void slotToKeyDelKey(sds key, redisDb *db);
 void slotToKeyDelEntry(dictEntry *entry, redisDb *db);
 void slotToKeyReplaceEntry(dictEntry *entry, redisDb *db);
 void slotToKeyInit(redisDb *db);

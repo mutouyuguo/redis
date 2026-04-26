@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "hashtable.h"
 
 /*-----------------------------------------------------------------------------
  * Set Commands
@@ -52,11 +53,11 @@ robj *setTypeCreate(sds value) {
 int setTypeAdd(robj *subject, sds value) {
     long long llval;
     if (subject->encoding == OBJ_ENCODING_HT) {
-        dict *ht = subject->ptr;
-        dictEntry *de = dictAddRaw(ht,value,NULL);
-        if (de) {
-            dictSetKey(ht,de,sdsdup(value));
-            dictSetVal(ht,de,NULL);
+        hashtable *ht = subject->ptr;
+        int ht_added = hashtableAdd(ht, sdsdup(value));
+        if (ht_added) {
+            
+            
             return 1;
         }
     } else if (subject->encoding == OBJ_ENCODING_INTSET) {
@@ -79,7 +80,7 @@ int setTypeAdd(robj *subject, sds value) {
 
             /* The set *was* an intset and this value is not integer
              * encodable, so dictAdd should always work. */
-            serverAssert(dictAdd(subject->ptr,sdsdup(value),NULL) == DICT_OK);
+            serverAssert(hashtableAdd(subject->ptr, sdsdup(value)));
             return 1;
         }
     } else {
@@ -91,8 +92,8 @@ int setTypeAdd(robj *subject, sds value) {
 int setTypeRemove(robj *setobj, sds value) {
     long long llval;
     if (setobj->encoding == OBJ_ENCODING_HT) {
-        if (dictDelete(setobj->ptr,value) == DICT_OK) {
-            if (htNeedsResize(setobj->ptr)) dictResize(setobj->ptr);
+        if (hashtableDelete(setobj->ptr, value)) {
+            
             return 1;
         }
     } else if (setobj->encoding == OBJ_ENCODING_INTSET) {
@@ -110,7 +111,7 @@ int setTypeRemove(robj *setobj, sds value) {
 int setTypeIsMember(robj *subject, sds value) {
     long long llval;
     if (subject->encoding == OBJ_ENCODING_HT) {
-        return dictFind((dict*)subject->ptr,value) != NULL;
+        void *is_found = NULL; return hashtableFind(subject->ptr, value, &is_found);
     } else if (subject->encoding == OBJ_ENCODING_INTSET) {
         if (isSdsRepresentableAsLongLong(value,&llval) == C_OK) {
             return intsetFind((intset*)subject->ptr,llval);
@@ -126,7 +127,7 @@ setTypeIterator *setTypeInitIterator(robj *subject) {
     si->subject = subject;
     si->encoding = subject->encoding;
     if (si->encoding == OBJ_ENCODING_HT) {
-        si->di = dictGetIterator(subject->ptr);
+        si->hashtable_iterator = hashtableCreateIterator(subject->ptr, 0);
     } else if (si->encoding == OBJ_ENCODING_INTSET) {
         si->ii = 0;
     } else {
@@ -137,7 +138,7 @@ setTypeIterator *setTypeInitIterator(robj *subject) {
 
 void setTypeReleaseIterator(setTypeIterator *si) {
     if (si->encoding == OBJ_ENCODING_HT)
-        dictReleaseIterator(si->di);
+        hashtableReleaseIterator(si->hashtable_iterator);
     zfree(si);
 }
 
@@ -156,9 +157,9 @@ void setTypeReleaseIterator(setTypeIterator *si) {
  * When there are no longer elements -1 is returned. */
 int setTypeNext(setTypeIterator *si, sds *sdsele, int64_t *llele) {
     if (si->encoding == OBJ_ENCODING_HT) {
-        dictEntry *de = dictNext(si->di);
-        if (de == NULL) return -1;
-        *sdsele = dictGetKey(de);
+        void *ht_entry = NULL; int ht_has_next = hashtableNext(si->hashtable_iterator, &ht_entry);
+        if (!ht_has_next) return -1;
+        *sdsele = (sds)ht_entry;
         *llele = -123456789; /* Not needed. Defensive. */
     } else if (si->encoding == OBJ_ENCODING_INTSET) {
         if (!intsetGet(si->subject->ptr,si->ii++,llele))
@@ -210,8 +211,8 @@ sds setTypeNextObject(setTypeIterator *si) {
  * used field with values which are easy to trap if misused. */
 int setTypeRandomElement(robj *setobj, sds *sdsele, int64_t *llele) {
     if (setobj->encoding == OBJ_ENCODING_HT) {
-        dictEntry *de = dictGetFairRandomKey(setobj->ptr);
-        *sdsele = dictGetKey(de);
+        void *ht_rand = NULL; hashtableFairRandomEntry(setobj->ptr, &ht_rand);
+        *sdsele = (sds)ht_rand;
         *llele = -123456789; /* Not needed. Defensive. */
     } else if (setobj->encoding == OBJ_ENCODING_INTSET) {
         *llele = intsetRandom(setobj->ptr);
@@ -224,7 +225,7 @@ int setTypeRandomElement(robj *setobj, sds *sdsele, int64_t *llele) {
 
 unsigned long setTypeSize(const robj *subject) {
     if (subject->encoding == OBJ_ENCODING_HT) {
-        return dictSize((const dict*)subject->ptr);
+        return hashtableSize((const hashtable *)subject->ptr);
     } else if (subject->encoding == OBJ_ENCODING_INTSET) {
         return intsetLen((const intset*)subject->ptr);
     } else {
@@ -242,17 +243,17 @@ void setTypeConvert(robj *setobj, int enc) {
 
     if (enc == OBJ_ENCODING_HT) {
         int64_t intele;
-        dict *d = dictCreate(&setDictType);
+        hashtable *d = hashtableCreate(&setHashtableType);
         sds element;
 
         /* Presize the dict to avoid rehashing */
-        dictExpand(d,intsetLen(setobj->ptr));
+        hashtableExpand(d, intsetLen(setobj->ptr));
 
         /* To add the elements we extract integers and create redis objects */
         si = setTypeInitIterator(setobj);
         while (setTypeNext(si,&element,&intele) != -1) {
             element = sdsfromlonglong(intele);
-            serverAssert(dictAdd(d,element,NULL) == DICT_OK);
+            serverAssert(hashtableAdd(d, element));
         }
         setTypeReleaseIterator(si);
 
@@ -287,8 +288,8 @@ robj *setTypeDup(robj *o) {
         set->encoding = OBJ_ENCODING_INTSET;
     } else if (o->encoding == OBJ_ENCODING_HT) {
         set = createSetObject();
-        dict *d = o->ptr;
-        dictExpand(set->ptr, dictSize(d));
+        hashtable *d = o->ptr;
+        hashtableExpand(set->ptr, hashtableSize(d));
         si = setTypeInitIterator(o);
         while (setTypeNext(si, &elesds, &intobj) != -1) {
             setTypeAdd(set, elesds);
@@ -663,7 +664,7 @@ void srandmemberWithCountCommand(client *c) {
     int64_t llele;
     int encoding;
 
-    dict *d;
+    dict *d;  /* temporary sampling set */
 
     if (getRangeLongFromObjectOrReply(c,c->argv[2],-LONG_MAX,LONG_MAX,&l,NULL) != C_OK) return;
     if (l >= 0) {
@@ -747,9 +748,9 @@ void srandmemberWithCountCommand(client *c) {
             int retval = DICT_ERR;
 
             if (encoding == OBJ_ENCODING_INTSET) {
-                retval = dictAdd(d,sdsfromlonglong(llele),NULL);
+                retval = dictAdd(d, sdsfromlonglong(llele), NULL);
             } else {
-                retval = dictAdd(d,sdsdup(ele),NULL);
+                retval = dictAdd(d, sdsdup(ele), NULL);
             }
             serverAssert(retval == DICT_OK);
         }

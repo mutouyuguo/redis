@@ -29,6 +29,7 @@
  */
 
 #include "server.h"
+#include "hashtable.h"
 #include "functions.h"
 #include <math.h>
 #include <ctype.h>
@@ -235,7 +236,7 @@ robj *createQuicklistObject(void) {
 }
 
 robj *createSetObject(void) {
-    dict *d = dictCreate(&setDictType);
+    hashtable *d = hashtableCreate(&setHashtableType);
     robj *o = createObject(OBJ_SET,d);
     o->encoding = OBJ_ENCODING_HT;
     return o;
@@ -304,7 +305,7 @@ void freeListObject(robj *o) {
 void freeSetObject(robj *o) {
     switch (o->encoding) {
     case OBJ_ENCODING_HT:
-        dictRelease((dict*) o->ptr);
+        hashtableRelease((hashtable*) o->ptr);
         break;
     case OBJ_ENCODING_INTSET:
         zfree(o->ptr);
