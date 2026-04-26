@@ -552,6 +552,40 @@ dictType sdsHashDictType = {
     NULL                        /* allow to expand */
 };
 
+/* ─── Hashtable helpers (Valkey 8.1 port) ─── */
+
+#include "hashtable.h"
+
+int hashtableSdsKeyCompare(const void *key1, const void *key2) {
+    const sds s1 = (const sds)key1, s2 = (const sds)key2;
+    size_t l1 = sdslen(s1), l2 = sdslen(s2);
+    if (l1 != l2) return 1;
+    return memcmp(s1, s2, l1);
+}
+
+void hashtableDictSdsDestructor(void *val) {
+    sdsfree(val);
+}
+
+const void *zsetHashtableGetKey(const void *element) {
+    return ((const zskiplistNode *)element)->ele;
+}
+
+uint64_t hashtableSdsHash(const void *key) {
+    return dictGenHashFunction((const unsigned char *)key, sdslen((char *)key));
+}
+
+hashtableType setHashtableType = {
+    .hashFunction = dictSdsHash,
+    .keyCompare = hashtableSdsKeyCompare,
+    .entryDestructor = hashtableDictSdsDestructor};
+
+hashtableType zsetHashtableType = {
+    .hashFunction = dictSdsHash,
+    .entryGetKey = zsetHashtableGetKey,
+    .keyCompare = hashtableSdsKeyCompare,
+};
+
 int htNeedsResize(dict *dict) {
     long long size, used;
 
@@ -561,95 +595,15 @@ int htNeedsResize(dict *dict) {
             (used*100/size < HASHTABLE_MIN_FILL));
 }
 
-/* ─── Hashtable helpers (ported from Valkey 8.1) ─── */
 
-int hashtableSdsKeyCompare(const void *key1, const void *key2) {
-    const sds s1 = (const sds)key1, s2 = (const sds)key2;
-    size_t l1 = sdslen(s1), l2 = sdslen(s2);
-    if (l1 != l2) return 1;
-    return memcmp(s1, s2, l1);
-}
-
-int hashtableResizeAllowed(size_t moreMem, double usedRatio) {
-    UNUSED(moreMem);
-    /* Do not resize if the dict is currently resizing, or if we are in fork child. */
-    if (dictIsRehashing(server.db->dict) || server.in_fork_child) return 0;
-    /* unresized used ratio must not be smaller than 1% and no larger than 200% */
-    return usedRatio > 0.01 && usedRatio < 2;
-}
-
-uint64_t hashtableSdsHash(const void *key) {
-    return dictGenHashFunction((const unsigned char *)key, sdslen((char *)key));
-}
-
-const void *hashtableObjectGetKey(const void *entry) {
-    return ((const robj *)entry)->ptr;
-}
-
-void hashtableObjectDestructor(void *val) {
-    if (val == NULL) return;
-    decrRefCount(val);
-}
-
-void hashtableObjectPrefetchValue(const void *entry) {
-    const robj *obj = entry;
-    if (obj->encoding != OBJ_ENCODING_EMBSTR &&
-        obj->encoding != OBJ_ENCODING_INT) {
-        __builtin_prefetch(obj->ptr);
-    }
-}
-
-void hashtableDictSdsDestructor(void *val) {
-    dictSdsDestructor(NULL, val);
-}
-
-hashtableType setHashtableType = {
-    .hashFunction = dictSdsHash,
-    .keyCompare = hashtableSdsKeyCompare,
-    .entryDestructor = hashtableDictSdsDestructor};
-
-const void *zsetHashtableGetKey(const void *element) {
-    return ((const zskiplistNode *)element)->ele;
-}
-
-hashtableType zsetHashtableType = {
-    .hashFunction = dictSdsHash,
-    .entryGetKey = zsetHashtableGetKey,
-    .keyCompare = hashtableSdsKeyCompare,
-};
 
 int hashtableObjKeyCompare(const void *key1, const void *key2) {
     const robj *o1 = key1, *o2 = key2;
     return hashtableSdsKeyCompare(o1->ptr, o2->ptr);
 }
 
-/* Kvstore hashtable types (will be wired to db->keys / db->expires) */
+/* TODO: kvstore type definitions (db->keys/db->expires) will go here */
 
-hashtableType kvstoreKeysHashtableType = {
-    .entryPrefetchValue = hashtableObjectPrefetchValue,
-    .entryGetKey = hashtableObjectGetKey,
-    .hashFunction = hashtableSdsHash,
-    .keyCompare = hashtableSdsKeyCompare,
-    .entryDestructor = hashtableObjectDestructor,
-    .resizeAllowed = hashtableResizeAllowed,
-    .rehashingStarted = NULL,  /* kvstore callbacks TBD */
-    .rehashingCompleted = NULL,
-    .trackMemUsage = NULL,
-    .getMetadataSize = NULL,
-};
-
-hashtableType kvstoreExpiresHashtableType = {
-    .entryPrefetchValue = hashtableObjectPrefetchValue,
-    .entryGetKey = hashtableObjectGetKey,
-    .hashFunction = hashtableSdsHash,
-    .keyCompare = hashtableSdsKeyCompare,
-    .entryDestructor = NULL, /* shared with keyspace table */
-    .resizeAllowed = hashtableResizeAllowed,
-    .rehashingStarted = NULL,
-    .rehashingCompleted = NULL,
-    .trackMemUsage = NULL,
-    .getMetadataSize = NULL,
-};
 
 /* If the percentage of used slots in the HT reaches HASHTABLE_MIN_FILL
  * we resize the hash table to save memory */

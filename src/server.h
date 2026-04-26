@@ -1269,6 +1269,11 @@ typedef struct zset {
     zskiplist *zsl;
 } zset;
 
+/* hashtable externs (Valkey port) */
+extern struct hashtableType setHashtableType;
+extern struct hashtableType zsetHashtableType;
+const void *zsetHashtableGetKey(const void *element);
+
 typedef struct clientBufferLimitsConfig {
     unsigned long long hard_limit_bytes;
     unsigned long long soft_limit_bytes;
@@ -2361,11 +2366,6 @@ extern dictType setDictType;
 extern dictType BenchmarkDictType;
 extern dictType zsetDictType;
 extern dictType dbDictType;
-extern struct hashtableType setHashtableType;
-extern struct hashtableType zsetHashtableType;
-extern struct hashtableType hashHashtableType;
-extern struct hashtableType kvstoreKeysHashtableType;
-extern struct hashtableType kvstoreExpiresHashtableType;
 extern double R_Zero, R_PosInf, R_NegInf, R_Nan;
 extern dictType hashDictType;
 extern dictType stringSetDictType;
