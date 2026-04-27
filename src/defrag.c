@@ -848,12 +848,12 @@ long defragKey(redisDb *db, dictEntry *de) {
     newsds = activeDefragSds(keysds);
     if (newsds)
         defragged++, de->key = newsds;
-    if (dictSize(db->expires)) {
+    if (kvstoreSize(db->expires)) {
          /* Dirty code:
           * I can't search in db->expires for that key after i already released
           * the pointer it holds it won't be able to do the string compare */
-        uint64_t hash = dictGetHash(db->dict, de->key);
-        replaceSatelliteDictKeyPtrAndOrDefragDictEntry(db->expires, keysds, newsds, hash, &defragged);
+        uint64_t hash = dictGetHash((dict*)db->keys, de->key);
+        replaceSatelliteDictKeyPtrAndOrDefragDictEntry((dict*)db->expires, keysds, newsds, hash, &defragged);
     }
 
     /* Try to defrag robj and / or string value. */
@@ -927,7 +927,7 @@ void defragDictBucketCallback(dict *d, dictEntry **bucketref) {
         dictEntry *de = *bucketref, *newde;
         if ((newde = activeDefragAlloc(de))) {
             *bucketref = newde;
-            if (server.cluster_enabled && d == server.db[0].dict) {
+            if (server.cluster_enabled && d == server.db[0].keys) {
                 /* Cluster keyspace dict. Update slot-to-entries mapping. */
                 slotToKeyReplaceEntry(newde, server.db);
             }
@@ -1031,11 +1031,11 @@ int defragLaterStep(redisDb *db, long long endtime) {
         }
 
         /* each time we enter this function we need to fetch the key from the dict again (if it still exists) */
-        dictEntry *de = dictFind(db->dict, defrag_later_current_key);
+        dbKeyEntry *de = NULL; kvstoreHashtableFind(db->keys, 0, defrag_later_current_key, (void**)&de);
         key_defragged = server.stat_active_defrag_hits;
         do {
             int quit = 0;
-            if (defragLaterItem(de, &defrag_later_cursor, endtime,db->id))
+            if (defragLaterItem((dictEntry*)de, &defrag_later_cursor, endtime,db->id))
                 quit = 1; /* time is up, we didn't finish all the work */
 
             /* Once in 16 scan iterations, 512 pointer reallocations, or 64 fields
@@ -1193,7 +1193,7 @@ void activeDefragCycle(void) {
                 break; /* this will exit the function and we'll continue on the next cycle */
             }
 
-            cursor = dictScan(db->dict, cursor, defragScanCallback, defragDictBucketCallback, db);
+            cursor = dictScan((dict*)(db->keys), cursor, defragScanCallback, defragDictBucketCallback, db);
 
             /* Once in 16 scan iterations, 512 pointer reallocations. or 64 keys
              * (if we have a lot of pointers in one hash bucket or rehashing),

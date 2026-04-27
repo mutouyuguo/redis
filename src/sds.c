@@ -41,7 +41,7 @@
 
 const char *SDS_NOINIT = "SDS_NOINIT";
 
-static inline int sdsHdrSize(char type) {
+inline int sdsHdrSize(char type) {
     switch(type&SDS_TYPE_MASK) {
         case SDS_TYPE_5:
             return sizeof(struct sdshdr5);
@@ -57,20 +57,17 @@ static inline int sdsHdrSize(char type) {
     return 0;
 }
 
-static inline char sdsReqType(size_t string_size) {
-    if (string_size < 1<<5)
-        return SDS_TYPE_5;
-    if (string_size < 1<<8)
-        return SDS_TYPE_8;
-    if (string_size < 1<<16)
-        return SDS_TYPE_16;
-#if (LONG_MAX == LLONG_MAX)
-    if (string_size < 1ll<<32)
-        return SDS_TYPE_32;
+inline char sdsReqType(size_t string_size) {
+    if (string_size < 1<<5) return SDS_TYPE_5;
+    if (string_size < 1<<8) return SDS_TYPE_8;
+    if (string_size < 1<<16) return SDS_TYPE_16;
+    if (string_size < 1<<32) return SDS_TYPE_32;
     return SDS_TYPE_64;
-#else
-    return SDS_TYPE_32;
-#endif
+}
+
+size_t sdsReqSize(size_t len, char type) {
+    return len + sdsHdrSize(type) + 1;
+
 }
 
 static inline size_t sdsTypeMaxSize(char type) {
@@ -161,6 +158,64 @@ sds _sdsnewlen(const void *init, size_t initlen, int trymalloc) {
     }
     if (initlen && init)
         memcpy(s, init, initlen);
+    s[initlen] = '\0';
+    return s;
+}
+
+/* Write an sds with type `type` into a pre-allocated buffer `buf` of size
+ * `bufsize`. Returns an sds handle to the string within the buffer.
+ * Use sdsReqType(length) to compute the type and sdsReqSize(length, type)
+ * to compute the required buffer size. */
+sds sdswrite(char *buf, size_t bufsize, char type, const char *init, size_t initlen) {
+    assert(bufsize >= sdsReqSize(initlen, type));
+    int hdrlen = sdsHdrSize(type);
+    size_t usable = bufsize - hdrlen - 1;
+    sds s = buf + hdrlen;
+    unsigned char *fp = ((unsigned char *)s) - 1;
+
+    switch (type) {
+    case SDS_TYPE_5: {
+        *fp = type | (initlen << SDS_TYPE_BITS);
+        break;
+    }
+    case SDS_TYPE_8: {
+        SDS_HDR_VAR(8, s);
+        sh->len = initlen;
+        assert(usable <= sdsTypeMaxSize(type));
+        sh->alloc = usable;
+        *fp = type;
+        break;
+    }
+    case SDS_TYPE_16: {
+        SDS_HDR_VAR(16, s);
+        sh->len = initlen;
+        assert(usable <= sdsTypeMaxSize(type));
+        sh->alloc = usable;
+        *fp = type;
+        break;
+    }
+    case SDS_TYPE_32: {
+        SDS_HDR_VAR(32, s);
+        sh->len = initlen;
+        assert(usable <= sdsTypeMaxSize(type));
+        sh->alloc = usable;
+        *fp = type;
+        break;
+    }
+    case SDS_TYPE_64: {
+        SDS_HDR_VAR(64, s);
+        sh->len = initlen;
+        assert(usable <= sdsTypeMaxSize(type));
+        sh->alloc = usable;
+        *fp = type;
+        break;
+    }
+    }
+    if (init == SDS_NOINIT)
+        init = NULL;
+    else if (!init)
+        memset(s, 0, initlen);
+    if (initlen && init) memcpy(s, init, initlen);
     s[initlen] = '\0';
     return s;
 }

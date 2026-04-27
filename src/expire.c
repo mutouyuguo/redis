@@ -110,6 +110,29 @@ int activeExpireCycleTryExpire(redisDb *db, dictEntry *de, long long now) {
 #define ACTIVE_EXPIRE_CYCLE_ACCEPTABLE_STALE 10 /* % of stale keys after which
                                                    we do extra efforts. */
 
+/* kvstoreScan callback for activeExpireCycle.
+ * Receives raw dbExpireEntry pointer from the expires hashtable. */
+struct expireScanCtx {
+    redisDb *db;
+    long long now;
+    unsigned long *sampled;
+    unsigned long *expired;
+    long long *ttl_sum;
+    int *ttl_samples;
+};
+void expireScanCallback(void *privdata, void *entry) {
+    struct expireScanCtx *ctx = privdata;
+    dbExpireEntry *e = entry;
+    long long ttl = e->expire - ctx->now;
+    if (activeExpireCycleTryExpire(ctx->db, (dictEntry*)e, ctx->now))
+        (*ctx->expired)++;
+    if (ttl > 0) {
+        *ctx->ttl_sum += ttl;
+        (*ctx->ttl_samples)++;
+    }
+    (*ctx->sampled)++;
+}
+
 void activeExpireCycle(int type) {
     /* Adjust the running parameters according to the configured expire
      * effort. The default effort is 1, and the maximum configurable effort
@@ -210,11 +233,11 @@ void activeExpireCycle(int type) {
             iteration++;
 
             /* If there is nothing to expire try next DB ASAP. */
-            if ((num = dictSize(db->expires)) == 0) {
+            if ((num = kvstoreSize(db->expires)) == 0) {
                 db->avg_ttl = 0;
                 break;
             }
-            slots = dictSlots(db->expires);
+            slots = kvstoreBuckets(db->expires);
             now = mstime();
 
             /* When there are less than 1% filled slots, sampling the key
@@ -243,38 +266,21 @@ void activeExpireCycle(int type) {
              * is very fast: we are in the cache line scanning a sequential
              * array of NULL pointers, so we can scan a lot more buckets
              * than keys in the same time. */
+            /* Use kvstoreScan for safe bucket iteration (handles bucket chains internally) */
             long max_buckets = num*20;
             long checked_buckets = 0;
+            struct expireScanCtx expire_scan_ctx;
+            expire_scan_ctx.db = db;
+            expire_scan_ctx.now = now;
+            expire_scan_ctx.sampled = &sampled;
+            expire_scan_ctx.expired = &expired;
+            expire_scan_ctx.ttl_sum = &ttl_sum;
+            expire_scan_ctx.ttl_samples = &ttl_samples;
 
-            while (sampled < num && checked_buckets < max_buckets) {
-                for (int table = 0; table < 2; table++) {
-                    if (table == 1 && !dictIsRehashing(db->expires)) break;
-
-                    unsigned long idx = db->expires_cursor;
-                    idx &= DICTHT_SIZE_MASK(db->expires->ht_size_exp[table]);
-                    dictEntry *de = db->expires->ht_table[table][idx];
-                    long long ttl;
-
-                    /* Scan the current bucket of the current table. */
-                    checked_buckets++;
-                    while(de) {
-                        /* Get the next entry now since this entry may get
-                         * deleted. */
-                        dictEntry *e = de;
-                        de = de->next;
-
-                        ttl = dictGetSignedIntegerVal(e)-now;
-                        if (activeExpireCycleTryExpire(db,e,now)) expired++;
-                        if (ttl > 0) {
-                            /* We want the average TTL of keys yet
-                             * not expired. */
-                            ttl_sum += ttl;
-                            ttl_samples++;
-                        }
-                        sampled++;
-                    }
-                }
-                db->expires_cursor++;
+            while (checked_buckets < max_buckets) {
+                db->expires_cursor = kvstoreScan(db->expires, db->expires_cursor, -1, expireScanCallback, NULL, &expire_scan_ctx);
+                checked_buckets++;
+                if (db->expires_cursor == 0) break;
             }
             total_expired += expired;
             total_sampled += sampled;
@@ -388,11 +394,11 @@ void expireSlaveKeys(void) {
         while(dbids && dbid < server.dbnum) {
             if ((dbids & 1) != 0) {
                 redisDb *db = server.db+dbid;
-                dictEntry *expire = dictFind(db->expires,keyname);
+                dbExpireEntry *expire = NULL; kvstoreHashtableFind(db->expires, 0, keyname, (void**)&expire);
                 int expired = 0;
 
                 if (expire &&
-                    activeExpireCycleTryExpire(server.db+dbid,expire,start))
+                    activeExpireCycleTryExpire(server.db+dbid, (dictEntry*)expire, start))
                 {
                     expired = 1;
                 }

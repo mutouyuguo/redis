@@ -272,6 +272,16 @@ sds sdsResize(sds s, size_t size, int would_regrow);
 size_t sdsAllocSize(sds s);
 void *sdsAllocPtr(sds s);
 
+/* Returns the minimum required size to store an sds string of the given
+ * length and type. */
+int sdsHdrSize(char type);
+char sdsReqType(size_t string_size);
+size_t sdsReqSize(size_t len, char type);
+
+/* Write an sds of type `type` into a pre-allocated buffer `buf` of size
+ * `bufsize`. Returns an sds handle to the string within the buffer. */
+sds sdswrite(char *buf, size_t bufsize, char type, const char *init, size_t initlen);
+
 /* Export the allocator used by SDS to the program using SDS.
  * Sometimes the program SDS is linked to, may use a different set of
  * allocators, but may want to allocate or free things that SDS will

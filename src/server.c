@@ -602,16 +602,55 @@ int hashtableObjKeyCompare(const void *key1, const void *key2) {
     return hashtableSdsKeyCompare(o1->ptr, o2->ptr);
 }
 
-/* TODO: kvstore type definitions (db->keys/db->expires) will go here */
+int hashtableResizeAllowed(size_t moremem, double usedRatio) {
+    UNUSED(moremem);
+    return usedRatio < REDIS_HT_MINFILL;
+}
+
+const void *dbKeyEntryGetKey(const void *entry) {
+    return ((const dbKeyEntry *)entry)->key;
+}
+void dbKeyEntryDestructor(void *entry) {
+    dbKeyEntry *e = (dbKeyEntry *)entry;
+    sdsfree(e->key);
+    if (e->val) decrRefCount(e->val);
+    zfree(e);
+}
+const void *dbExpireEntryGetKey(const void *entry) {
+    return ((const dbExpireEntry *)entry)->key;
+}
+void dbExpireEntryDestructor(void *entry) {
+    zfree(entry);
+}
+hashtableType kvstoreKeysHashtableType = {
+    .entryGetKey = dbKeyEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = hashtableSdsKeyCompare,
+    .entryDestructor = dbKeyEntryDestructor,
+    .resizeAllowed = hashtableResizeAllowed,
+    .rehashingStarted = kvstoreHashtableRehashingStarted,
+    .rehashingCompleted = kvstoreHashtableRehashingCompleted,
+    .trackMemUsage = kvstoreHashtableTrackMemUsage,
+    .getMetadataSize = kvstoreHashtableMetadataSize,
+};
+hashtableType kvstoreExpiresHashtableType = {
+    .entryGetKey = dbExpireEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = hashtableSdsKeyCompare,
+    .entryDestructor = dbExpireEntryDestructor,
+    .resizeAllowed = hashtableResizeAllowed,
+    .rehashingStarted = kvstoreHashtableRehashingStarted,
+    .rehashingCompleted = kvstoreHashtableRehashingCompleted,
+    .trackMemUsage = kvstoreHashtableTrackMemUsage,
+    .getMetadataSize = kvstoreHashtableMetadataSize,
+};
 
 
 /* If the percentage of used slots in the HT reaches HASHTABLE_MIN_FILL
  * we resize the hash table to save memory */
 void tryResizeHashTables(int dbid) {
-    if (htNeedsResize(server.db[dbid].dict))
-        dictResize(server.db[dbid].dict);
-    if (htNeedsResize(server.db[dbid].expires))
-        dictResize(server.db[dbid].expires);
+    kvstoreTryResizeHashtables(server.db[dbid].keys, -1);
+    kvstoreTryResizeHashtables(server.db[dbid].expires, -1);
 }
 
 /* Our hash table implementation performs rehashing incrementally while
@@ -622,15 +661,11 @@ void tryResizeHashTables(int dbid) {
  * The function returns 1 if some rehashing was performed, otherwise 0
  * is returned. */
 int incrementallyRehash(int dbid) {
-    /* Keys dictionary */
-    if (dictIsRehashing(server.db[dbid].dict)) {
-        dictRehashMilliseconds(server.db[dbid].dict,1);
-        return 1; /* already used our millisecond for this loop... */
+    if (kvstoreIncrementallyRehash(server.db[dbid].keys, 1000)) {
+        return 1;
     }
-    /* Expires */
-    if (dictIsRehashing(server.db[dbid].expires)) {
-        dictRehashMilliseconds(server.db[dbid].expires,1);
-        return 1; /* already used our millisecond for this loop... */
+    if (kvstoreIncrementallyRehash(server.db[dbid].expires, 1000)) {
+        return 1;
     }
     return 0;
 }
@@ -1332,9 +1367,9 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
             for (j = 0; j < server.dbnum; j++) {
                 long long size, used, vkeys;
 
-                size = dictSlots(server.db[j].dict);
-                used = dictSize(server.db[j].dict);
-                vkeys = dictSize(server.db[j].expires);
+                size = kvstoreBuckets(server.db[j].keys);
+                used = kvstoreSize(server.db[j].keys);
+                vkeys = kvstoreSize(server.db[j].expires);
                 if (used || vkeys) {
                     serverLog(LL_VERBOSE,"DB %d: %lld keys (%lld volatile) in %lld slots HT.",j,used,vkeys,size);
                 }
@@ -2598,8 +2633,9 @@ void initServer(void) {
 
     /* Create the Redis databases, and initialize other internal state. */
     for (j = 0; j < server.dbnum; j++) {
-        server.db[j].dict = dictCreate(&dbDictType);
-        server.db[j].expires = dictCreate(&dbExpiresDictType);
+        int kvs_flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES;
+        server.db[j].keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, kvs_flags);
+        server.db[j].expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, kvs_flags);
         server.db[j].expires_cursor = 0;
         server.db[j].blocking_keys = dictCreate(&keylistDictType);
         server.db[j].ready_keys = dictCreate(&objectKeyPointerValueDictType);
@@ -6079,8 +6115,8 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
         for (j = 0; j < server.dbnum; j++) {
             long long keys, vkeys;
 
-            keys = dictSize(server.db[j].dict);
-            vkeys = dictSize(server.db[j].expires);
+            keys = kvstoreSize(server.db[j].keys);
+            vkeys = kvstoreSize(server.db[j].expires);
             if (keys || vkeys) {
                 info = sdscatprintf(info,
                     "db%d:keys=%lld,expires=%lld,avg_ttl=%lld\r\n",

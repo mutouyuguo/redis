@@ -374,7 +374,7 @@ void touchWatchedKey(redisDb *db, robj *key) {
             /* The key was already expired when WATCH was called. */
             if (db == wk->db &&
                 equalStringObjects(key, wk->key) &&
-                dictFind(db->dict, key->ptr) == NULL)
+                kvstoreHashtableFind(db->keys, 0, key->ptr, (void**)&(dbKeyEntry*){NULL}) == NULL)
             {
                 /* Already expired key is deleted, so logically no change. Clear
                  * the flag. Deleted keys are not flagged as expired. */
@@ -412,9 +412,9 @@ void touchAllWatchedKeysInDb(redisDb *emptied, redisDb *replaced_with) {
     dictIterator *di = dictGetSafeIterator(emptied->watched_keys);
     while((de = dictNext(di)) != NULL) {
         robj *key = dictGetKey(de);
-        int exists_in_emptied = dictFind(emptied->dict, key->ptr) != NULL;
+        int exists_in_emptied = kvstoreHashtableFind(emptied->keys, 0, key->ptr, (void**)&(dbKeyEntry*){NULL}) != NULL;
         if (exists_in_emptied ||
-            (replaced_with && dictFind(replaced_with->dict, key->ptr)))
+            (replaced_with && kvstoreHashtableFind(replaced_with->keys, 0, key->ptr, (void**)&(dbKeyEntry*){NULL})))
         {
             list *clients = dictGetVal(de);
             if (!clients) continue;
@@ -422,7 +422,7 @@ void touchAllWatchedKeysInDb(redisDb *emptied, redisDb *replaced_with) {
             while((ln = listNext(&li))) {
                 watchedKey *wk = listNodeValue(ln);
                 if (wk->expired) {
-                    if (!replaced_with || !dictFind(replaced_with->dict, key->ptr)) {
+                    if (!replaced_with || !kvstoreHashtableFind(replaced_with->keys, 0, key->ptr, (void**)&(dbKeyEntry*){NULL})) {
                         /* Expired key now deleted. No logical change. Clear the
                          * flag. Deleted keys are not flagged as expired. */
                         wk->expired = 0;

@@ -582,7 +582,7 @@ int performEvictions(void) {
         sds bestkey = NULL;
         int bestdbid;
         redisDb *db;
-        dict *dict;
+        void *kvs_iter;
         dictEntry *de;
 
         if (server.maxmemory_policy & (MAXMEMORY_FLAG_LRU|MAXMEMORY_FLAG_LFU) ||
@@ -598,10 +598,10 @@ int performEvictions(void) {
                  * every DB. */
                 for (i = 0; i < server.dbnum; i++) {
                     db = server.db+i;
-                    dict = (server.maxmemory_policy & MAXMEMORY_FLAG_ALLKEYS) ?
-                            db->dict : db->expires;
-                    if ((keys = dictSize(dict)) != 0) {
-                        evictionPoolPopulate(i, dict, db->dict, pool);
+                    kvs_iter = (server.maxmemory_policy & MAXMEMORY_FLAG_ALLKEYS) ?
+                            db->keys : db->expires;
+                    if ((keys = kvstoreSize((kvstore*)kvs_iter)) != 0) {
+                        evictionPoolPopulate(i, (dict*)kvs_iter, (dict*)db->keys, pool);
                         total_keys += keys;
                     }
                 }
@@ -612,13 +612,15 @@ int performEvictions(void) {
                     if (pool[k].key == NULL) continue;
                     bestdbid = pool[k].dbid;
 
+                    dbKeyEntry *_ev = NULL;
                     if (server.maxmemory_policy & MAXMEMORY_FLAG_ALLKEYS) {
-                        de = dictFind(server.db[bestdbid].dict,
-                            pool[k].key);
+                        kvstoreHashtableFind(server.db[bestdbid].keys, 0,
+                            pool[k].key, (void**)&_ev);
                     } else {
-                        de = dictFind(server.db[bestdbid].expires,
-                            pool[k].key);
+                        kvstoreHashtableFind(server.db[bestdbid].expires, 0,
+                            pool[k].key, (void**)&_ev);
                     }
+                    de = (dictEntry*)_ev;
 
                     /* Remove the entry from the pool. */
                     if (pool[k].key != pool[k].cached)
@@ -629,7 +631,7 @@ int performEvictions(void) {
                     /* If the key exists, is our pick. Otherwise it is
                      * a ghost and we need to try the next element. */
                     if (de) {
-                        bestkey = dictGetKey(de);
+                        bestkey = ((dictEntry*)de)->key;
                         break;
                     } else {
                         /* Ghost... Iterate again. */
@@ -648,11 +650,11 @@ int performEvictions(void) {
             for (i = 0; i < server.dbnum; i++) {
                 j = (++next_db) % server.dbnum;
                 db = server.db+j;
-                dict = (server.maxmemory_policy == MAXMEMORY_ALLKEYS_RANDOM) ?
-                        db->dict : db->expires;
-                if (dictSize(dict) != 0) {
-                    de = dictGetRandomKey(dict);
-                    bestkey = dictGetKey(de);
+                kvs_iter = (server.maxmemory_policy == MAXMEMORY_ALLKEYS_RANDOM) ?
+                        db->keys : db->expires;
+                if (kvstoreSize((kvstore*)kvs_iter) != 0) {
+                    de = dictGetRandomKey((dict*)kvs_iter);
+                    bestkey = ((dictEntry*)de)->key;
                     bestdbid = j;
                     break;
                 }

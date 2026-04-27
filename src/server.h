@@ -36,6 +36,7 @@
 #include "rio.h"
 #include "atomicvar.h"
 #include "hashtable.h"
+#include "kvstore.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -188,6 +189,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 
 /* Hash table parameters */
 #define HASHTABLE_MIN_FILL        10      /* Minimal hash table fill 10% */
+#define REDIS_HT_MINFILL        0.1     /* Minimal fill ratio for hashtable resize */
 #define HASHTABLE_MAX_LOAD_FACTOR 1.618   /* Maximum hash table load factor. */
 
 /* Command flags. Please check the definition of struct redisCommand in this file
@@ -849,16 +851,17 @@ typedef struct RedisModuleDigest {
 #define LRU_CLOCK_MAX ((1<<LRU_BITS)-1) /* Max value of obj->lru */
 #define LRU_CLOCK_RESOLUTION 1000 /* LRU clock resolution in ms */
 
-#define OBJ_SHARED_REFCOUNT INT_MAX     /* Global object never destroyed. */
-#define OBJ_STATIC_REFCOUNT (INT_MAX-1) /* Object allocated in the stack. */
+#define OBJ_REFCOUNT_BITS 30
+#define OBJ_SHARED_REFCOUNT ((1 << OBJ_REFCOUNT_BITS) - 1)
+#define OBJ_STATIC_REFCOUNT ((1 << OBJ_REFCOUNT_BITS) - 2)
 #define OBJ_FIRST_SPECIAL_REFCOUNT OBJ_STATIC_REFCOUNT
 typedef struct redisObject {
     unsigned type:4;
     unsigned encoding:4;
-    unsigned lru:LRU_BITS; /* LRU time (relative to global lru_clock) or
-                            * LFU data (least significant 8 bits frequency
-                            * and most significant 16 bits access time). */
-    int refcount;
+    unsigned lru:LRU_BITS;
+    unsigned hasexpire:1;
+    unsigned hasembkey:1;
+    unsigned refcount:OBJ_REFCOUNT_BITS;
     void *ptr;
 } robj;
 
@@ -921,8 +924,8 @@ typedef struct clusterSlotToKeyMapping clusterSlotToKeyMapping;
  * by integers from 0 (the default database) up to the max configured
  * database. The database number is the 'id' field in the structure. */
 typedef struct redisDb {
-    dict *dict;                 /* The keyspace for this DB */
-    dict *expires;              /* Timeout of keys with a timeout set */
+    kvstore *keys;              /* The keyspace for this DB */
+    kvstore *expires;           /* Timeout of keys with a timeout set */
     dict *blocking_keys;        /* Keys with clients waiting for data (BLPOP)*/
     dict *ready_keys;           /* Blocked keys that received a PUSH */
     dict *watched_keys;         /* WATCHED keys for MULTI/EXEC CAS */
@@ -2360,6 +2363,17 @@ extern int io_threads_op;
  * Extern declarations
  *----------------------------------------------------------------------------*/
 
+typedef struct dbKeyEntry {
+    sds key;
+    robj *val;
+    struct dbKeyEntry *next_in_slot;
+    struct dbKeyEntry *prev_in_slot;
+} dbKeyEntry;
+typedef struct {
+    sds key;
+    long long expire;
+} dbExpireEntry;
+
 extern struct redisServer server;
 extern struct sharedObjectsStruct shared;
 extern dictType objectKeyPointerValueDictType;
@@ -2375,6 +2389,15 @@ extern dictType externalStringType;
 extern dictType sdsHashDictType;
 extern dictType dbExpiresDictType;
 extern dictType modulesDictType;
+extern hashtableType kvstoreKeysHashtableType;
+extern hashtableType kvstoreExpiresHashtableType;
+extern int hashtableResizeAllowed(size_t moremem, double usedRatio);
+sds objectGetKey(const robj *val);
+long long objectGetExpire(const robj *val);
+robj *objectSetExpire(robj *val, long long expire);
+robj *objectSetKeyAndExpire(robj *val, sds key, long long expire);
+robj *createObjectWithKeyAndExpire(int type, void *ptr, const sds key, long long expire);
+robj *createStringObjectWithKeyAndExpire(const char *ptr, size_t len, const sds key, long long expire);
 extern dictType sdsReplyDictType;
 extern dict *modules;
 

@@ -35,6 +35,12 @@
 #include "functions.h"
 
 #include <signal.h>
+
+static int getKVStoreIndexForKey(sds key) {
+    UNUSED(key);
+    return 0;
+}
+
 #include <ctype.h>
 
 /*-----------------------------------------------------------------------------
@@ -85,10 +91,11 @@ void updateLFU(robj *val) {
  * expired on replicas even if the master is lagging expiring our key via DELs
  * in the replication link. */
 robj *lookupKey(redisDb *db, robj *key, int flags) {
-    dictEntry *de = dictFind(db->dict,key->ptr);
+    dbKeyEntry *de = NULL;
+    kvstoreHashtableFind(db->keys, 0, key->ptr, (void**)&de);
     robj *val = NULL;
     if (de) {
-        val = dictGetVal(de);
+        val = de->val;
         /* Forcing deletion of expired keys on a replica makes the replica
          * inconsistent with the master. We forbid it on readonly replicas, but
          * we have to allow it on writable replicas to make write commands
@@ -187,11 +194,12 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
  * The program is aborted if the key already exists. */
 void dbAdd(redisDb *db, robj *key, robj *val) {
     sds copy = sdsdup(key->ptr);
-    dictEntry *de = dictAddRaw(db->dict, copy, NULL);
-    serverAssertWithInfo(NULL, key, de != NULL);
-    dictSetVal(db->dict, de, val);
+    dbKeyEntry *de = zmalloc(sizeof(dbKeyEntry));
+    de->key = copy;
+    de->val = val;
+    serverAssert(kvstoreHashtableAdd(db->keys, 0, de));
     signalKeyAsReady(db, key, val->type);
-    if (server.cluster_enabled) slotToKeyAddEntry(de, db);
+    if (server.cluster_enabled) slotToKeyAddEntry((dictEntry*)de, db);
     notifyKeyspaceEvent(NOTIFY_NEW,"new",key,db->id);
 }
 
@@ -207,10 +215,14 @@ void dbAdd(redisDb *db, robj *key, robj *val) {
  * ownership of the SDS string, otherwise 0 is returned, and is up to the
  * caller to free the SDS string. */
 int dbAddRDBLoad(redisDb *db, sds key, robj *val) {
-    dictEntry *de = dictAddRaw(db->dict, key, NULL);
-    if (de == NULL) return 0;
-    dictSetVal(db->dict, de, val);
-    if (server.cluster_enabled) slotToKeyAddEntry(de, db);
+    dbKeyEntry *de = zmalloc(sizeof(dbKeyEntry));
+    de->key = key;
+    de->val = val;
+    if (!kvstoreHashtableAdd(db->keys, 0, de)) {
+        zfree(de);
+        return 0;
+    }
+    if (server.cluster_enabled) slotToKeyAddEntry((dictEntry*)de, db);
     return 1;
 }
 
@@ -220,29 +232,23 @@ int dbAddRDBLoad(redisDb *db, sds key, robj *val) {
  *
  * The program is aborted if the key was not already present. */
 void dbOverwrite(redisDb *db, robj *key, robj *val) {
-    dictEntry *de = dictFind(db->dict,key->ptr);
-
+    int dict_index = getKVStoreIndexForKey(key->ptr);
+    dbKeyEntry *de = NULL;
+    kvstoreHashtableFind(db->keys, 0, key->ptr, (void**)&de);
     serverAssertWithInfo(NULL,key,de != NULL);
-    dictEntry auxentry = *de;
-    robj *old = dictGetVal(de);
+    robj *old = de->val;
     if (server.maxmemory_policy & MAXMEMORY_FLAG_LFU) {
         val->lru = old->lru;
     }
-    /* Although the key is not really deleted from the database, we regard 
-     * overwrite as two steps of unlink+add, so we still need to call the unlink
-     * callback of the module. */
     moduleNotifyKeyUnlink(key,old,db->id);
-    /* We want to try to unblock any client using a blocking XREADGROUP */
     if (old->type == OBJ_STREAM)
         signalKeyAsReady(db,key,old->type);
-    dictSetVal(db->dict, de, val);
-
+    de->val = val;
     if (server.lazyfree_lazy_server_del) {
         freeObjAsync(key,old,db->id);
-        dictSetVal(db->dict, &auxentry, NULL);
+    } else {
+        decrRefCount(old);
     }
-
-    dictFreeVal(db->dict, &auxentry);
 }
 
 /* High level Set operation. This function can be used in order to set
@@ -283,18 +289,21 @@ void setKey(client *c, redisDb *db, robj *key, robj *val, int flags) {
 robj *dbRandomKey(redisDb *db) {
     dictEntry *de;
     int maxtries = 100;
-    int allvolatile = dictSize(db->dict) == dictSize(db->expires);
+    int allvolatile = kvstoreSize(db->keys) == kvstoreSize(db->expires);
 
     while(1) {
         sds key;
         robj *keyobj;
 
-        de = dictGetFairRandomKey(db->dict);
-        if (de == NULL) return NULL;
+        int randomDictIndex = kvstoreGetFairRandomHashtableIndex(db->keys);
+        dbKeyEntry *de = NULL;
+        if (!kvstoreHashtableFairRandomEntry(db->keys, randomDictIndex, (void**)&de))
+            return NULL;
 
-        key = dictGetKey(de);
+        key = de->key;
         keyobj = createStringObject(key,sdslen(key));
-        if (dictFind(db->expires,key)) {
+        dbExpireEntry *exp_entry = NULL;
+        if (kvstoreHashtableFind(db->expires, 0, key, (void**)&exp_entry)) {
             if (allvolatile && server.masterhost && --maxtries == 0) {
                 /* If the DB is composed only of keys with an expire set,
                  * it could happen that all the keys are already logically
@@ -317,12 +326,13 @@ robj *dbRandomKey(redisDb *db) {
 
 /* Helper for sync and async delete. */
 static int dbGenericDelete(redisDb *db, robj *key, int async) {
+    int dict_index = getKVStoreIndexForKey(key->ptr);
     /* Deleting an entry from the expires dict will not free the sds of
      * the key, because it is shared with the main dictionary. */
-    if (dictSize(db->expires) > 0) dictDelete(db->expires,key->ptr);
-    dictEntry *de = dictUnlink(db->dict,key->ptr);
-    if (de) {
-        robj *val = dictGetVal(de);
+    if (kvstoreSize(db->expires) > 0) kvstoreHashtableDelete(db->expires, 0, key->ptr);
+    dbKeyEntry *de = NULL;
+    if (kvstoreHashtablePop(db->keys, 0, key->ptr, (void**)&de)) {
+        robj *val = de->val;
         /* Tells the module that the key has been unlinked from the database. */
         moduleNotifyKeyUnlink(key,val,db->id);
         /* We want to try to unblock any client using a blocking XREADGROUP */
@@ -330,10 +340,10 @@ static int dbGenericDelete(redisDb *db, robj *key, int async) {
             signalKeyAsReady(db,key,val->type);
         if (async) {
             freeObjAsync(key, val, db->id);
-            dictSetVal(db->dict, de, NULL);
+            de->val = NULL;
         }
-        if (server.cluster_enabled) slotToKeyDelEntry(de, db);
-        dictFreeUnlinkedEntry(db->dict,de);
+        if (server.cluster_enabled) slotToKeyDelEntry((dictEntry*)de, db);
+        {sdsfree(de->key); if(de->val) decrRefCount(de->val); zfree(de);};
         return 1;
     } else {
         return 0;
@@ -415,12 +425,12 @@ long long emptyDbStructure(redisDb *dbarray, int dbnum, int async,
     }
 
     for (int j = startdb; j <= enddb; j++) {
-        removed += dictSize(dbarray[j].dict);
+        removed += kvstoreSize(dbarray[j].keys);
         if (async) {
             emptyDbAsync(&dbarray[j]);
         } else {
-            dictEmpty(dbarray[j].dict,callback);
-            dictEmpty(dbarray[j].expires,callback);
+            kvstoreEmpty(dbarray[j].keys,(void(*)(hashtable*))callback);
+            kvstoreEmpty(dbarray[j].expires,(void(*)(hashtable*))callback);
         }
         /* Because all keys of database are removed, reset average ttl. */
         dbarray[j].avg_ttl = 0;
@@ -494,8 +504,8 @@ long long emptyData(int dbnum, int flags, void(callback)(dict*)) {
 redisDb *initTempDb(void) {
     redisDb *tempDb = zcalloc(sizeof(redisDb)*server.dbnum);
     for (int i=0; i<server.dbnum; i++) {
-        tempDb[i].dict = dictCreate(&dbDictType);
-        tempDb[i].expires = dictCreate(&dbExpiresDictType);
+        tempDb[i].keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
+        tempDb[i].expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES);
         tempDb[i].slots_to_keys = NULL;
     }
 
@@ -514,8 +524,8 @@ void discardTempDb(redisDb *tempDb, void(callback)(dict*)) {
     /* Release temp DBs. */
     emptyDbStructure(tempDb, -1, async, callback);
     for (int i=0; i<server.dbnum; i++) {
-        dictRelease(tempDb[i].dict);
-        dictRelease(tempDb[i].expires);
+        kvstoreRelease(tempDb[i].keys);
+        kvstoreRelease(tempDb[i].expires);
     }
 
     if (server.cluster_enabled) {
@@ -537,7 +547,7 @@ long long dbTotalServerKeyCount() {
     long long total = 0;
     int j;
     for (j = 0; j < server.dbnum; j++) {
-        total += dictSize(server.db[j].dict);
+        total += kvstoreSize(server.db[j].keys);
     }
     return total;
 }
@@ -736,17 +746,16 @@ void randomkeyCommand(client *c) {
 }
 
 void keysCommand(client *c) {
-    dictIterator *di;
-    dictEntry *de;
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(c->db->keys, HASHTABLE_ITER_SAFE);
+    dbKeyEntry *de = NULL;
     sds pattern = c->argv[1]->ptr;
     int plen = sdslen(pattern), allkeys;
     unsigned long numkeys = 0;
     void *replylen = addReplyDeferredLen(c);
 
-    di = dictGetSafeIterator(c->db->dict);
     allkeys = (pattern[0] == '*' && plen == 1);
-    while((de = dictNext(di)) != NULL) {
-        sds key = dictGetKey(de);
+    while(kvstoreIteratorNext(kvs_it, (void**)&de)) {
+        sds key = de->key;
         robj *keyobj;
 
         if (allkeys || stringmatchlen(pattern,plen,key,sdslen(key),0)) {
@@ -760,31 +769,34 @@ void keysCommand(client *c) {
         if (c->flags & CLIENT_CLOSE_ASAP)
             break;
     }
-    dictReleaseIterator(di);
+    kvstoreIteratorRelease(kvs_it);
     setDeferredArrayLen(c,replylen,numkeys);
 }
 
 /* This callback is used by scanGenericCommand in order to collect elements
  * returned by the dictionary iterator into a list. */
-void scanCallback(void *privdata, const dictEntry *de) {
+void scanCallback(void *privdata, void *elem) {
     void **pd = (void**) privdata;
     list *keys = pd[0];
     robj *o = pd[1];
     robj *key, *val = NULL;
 
     if (o == NULL) {
-        sds sdskey = dictGetKey(de);
+        dbKeyEntry *de = (dbKeyEntry *)elem;
+        sds sdskey = de->key;
         key = createStringObject(sdskey, sdslen(sdskey));
     } else if (o->type == OBJ_SET) {
-        sds keysds = dictGetKey(de);
+        sds keysds = (sds)elem;
         key = createStringObject(keysds,sdslen(keysds));
     } else if (o->type == OBJ_HASH) {
-        sds sdskey = dictGetKey(de);
+        dictEntry *de = (dictEntry *)elem;
+        sds sdskey = de->key;
         sds sdsval = dictGetVal(de);
         key = createStringObject(sdskey,sdslen(sdskey));
         val = createStringObject(sdsval,sdslen(sdsval));
     } else if (o->type == OBJ_ZSET) {
-        sds sdskey = dictGetKey(de);
+        dictEntry *de = (dictEntry *)elem;
+        sds sdskey = de->key;
         key = createStringObject(sdskey,sdslen(sdskey));
         val = createStringObjectFromLongDouble(*(double*)dictGetVal(de),0);
     } else {
@@ -833,7 +845,8 @@ void scanGenericCommand(client *c, robj *o, unsigned long cursor) {
     sds pat = NULL;
     sds typename = NULL;
     int patlen = 0, use_pattern = 0;
-    dict *ht;
+    void *ht;
+    int ht_is_hashtable = 0;
 
     /* Object must be NULL (to iterate keys names), or the type of the object
      * must be Set, Sorted Set, or Hash. */
@@ -888,8 +901,10 @@ void scanGenericCommand(client *c, robj *o, unsigned long cursor) {
 
     /* Handle the case of a hash table. */
     ht = NULL;
+    ht_is_hashtable = 0;
     if (o == NULL) {
-        ht = c->db->dict;
+        ht = c->db->keys;
+        ht_is_hashtable = 1;
     } else if (o->type == OBJ_SET && o->encoding == OBJ_ENCODING_HT) {
         ht = o->ptr;
     } else if (o->type == OBJ_HASH && o->encoding == OBJ_ENCODING_HT) {
@@ -903,19 +918,16 @@ void scanGenericCommand(client *c, robj *o, unsigned long cursor) {
 
     if (ht) {
         void *privdata[2];
-        /* We set the max number of iterations to ten times the specified
-         * COUNT, so if the hash table is in a pathological state (very
-         * sparsely populated) we avoid to block too much time at the cost
-         * of returning no or very few elements. */
         long maxiterations = count*10;
 
-        /* We pass two pointers to the callback: the list to which it will
-         * add new elements, and the object containing the dictionary so that
-         * it is possible to fetch more data in a type-dependent way. */
         privdata[0] = keys;
         privdata[1] = o;
         do {
-            cursor = dictScan(ht, cursor, scanCallback, NULL, privdata);
+            if (ht_is_hashtable) {
+                cursor = kvstoreScan((kvstore*)ht, cursor, -1, (hashtableScanFunction)scanCallback, NULL, privdata);
+            } else {
+                cursor = dictScan(ht, cursor, (void (*)(void*,const dictEntry*))scanCallback, NULL, privdata);
+            }
         } while (cursor &&
               maxiterations-- &&
               listLength(keys) < (unsigned long)count);
@@ -1021,7 +1033,7 @@ void scanCommand(client *c) {
 }
 
 void dbsizeCommand(client *c) {
-    addReplyLongLong(c,dictSize(c->db->dict));
+    addReplyLongLong(c,kvstoreSize(c->db->keys));
 }
 
 void lastsaveCommand(client *c) {
@@ -1340,10 +1352,10 @@ void scanDatabaseForReadyKeys(redisDb *db) {
     dictIterator *di = dictGetSafeIterator(db->blocking_keys);
     while((de = dictNext(di)) != NULL) {
         robj *key = dictGetKey(de);
-        dictEntry *kde = dictFind(db->dict,key->ptr);
+        dbKeyEntry *kde = NULL;
+        kvstoreHashtableFind(db->keys, 0, key->ptr, (void**)&kde);
         if (kde) {
-            robj *value = dictGetVal(kde);
-            signalKeyAsReady(db, key, value->type);
+            signalKeyAsReady(db, key, kde->val->type);
         }
     }
     dictReleaseIterator(di);
@@ -1363,16 +1375,16 @@ void scanDatabaseForDeletedStreams(redisDb *emptied, redisDb *replaced_with) {
         robj *key = dictGetKey(de);
         int was_stream = 0, is_stream = 0;
 
-        dictEntry *kde = dictFind(emptied->dict, key->ptr);
-        if (kde) {
-            robj *value = dictGetVal(kde);
-            was_stream = value->type == OBJ_STREAM;
+        dbKeyEntry *_kde = NULL;
+        kvstoreHashtableFind(emptied->keys, 0, key->ptr, (void**)&_kde);
+        if (_kde) {
+            was_stream = _kde->val->type == OBJ_STREAM;
         }
         if (replaced_with) {
-            dictEntry *kde = dictFind(replaced_with->dict, key->ptr);
-            if (kde) {
-                robj *value = dictGetVal(kde);
-                is_stream = value->type == OBJ_STREAM;
+            _kde = NULL;
+            kvstoreHashtableFind(replaced_with->keys, 0, key->ptr, (void**)&_kde);
+            if (_kde) {
+                is_stream = _kde->val->type == OBJ_STREAM;
             }
         }
         /* We want to try to unblock any client using a blocking XREADGROUP */
@@ -1409,12 +1421,12 @@ int dbSwapDatabases(int id1, int id2) {
     /* Swap hash tables. Note that we don't swap blocking_keys,
      * ready_keys and watched_keys, since we want clients to
      * remain in the same DB they were. */
-    db1->dict = db2->dict;
+    db1->keys = db2->keys;
     db1->expires = db2->expires;
     db1->avg_ttl = db2->avg_ttl;
     db1->expires_cursor = db2->expires_cursor;
 
-    db2->dict = aux.dict;
+    db2->keys = aux.keys;
     db2->expires = aux.expires;
     db2->avg_ttl = aux.avg_ttl;
     db2->expires_cursor = aux.expires_cursor;
@@ -1458,12 +1470,12 @@ void swapMainDbWithTempDb(redisDb *tempDb) {
         /* Swap hash tables. Note that we don't swap blocking_keys,
          * ready_keys and watched_keys, since clients 
          * remain in the same DB they were. */
-        activedb->dict = newdb->dict;
+        activedb->keys = newdb->keys;
         activedb->expires = newdb->expires;
         activedb->avg_ttl = newdb->avg_ttl;
         activedb->expires_cursor = newdb->expires_cursor;
 
-        newdb->dict = aux.dict;
+        newdb->keys = aux.keys;
         newdb->expires = aux.expires;
         newdb->avg_ttl = aux.avg_ttl;
         newdb->expires_cursor = aux.expires_cursor;
@@ -1520,10 +1532,10 @@ void swapdbCommand(client *c) {
  *----------------------------------------------------------------------------*/
 
 int removeExpire(redisDb *db, robj *key) {
-    /* An expire may only be removed if there is a corresponding entry in the
-     * main dict. Otherwise, the key will never be freed. */
-    serverAssertWithInfo(NULL,key,dictFind(db->dict,key->ptr) != NULL);
-    return dictDelete(db->expires,key->ptr) == DICT_OK;
+    int dict_index = getKVStoreIndexForKey(key->ptr);
+    dbKeyEntry *tmp = NULL;
+    serverAssertWithInfo(NULL,key,kvstoreHashtableFind(db->keys, dict_index, key->ptr, (void**)&tmp));
+    return kvstoreHashtableDelete(db->expires, dict_index, key->ptr);
 }
 
 /* Set an expire to the specified key. If the expire is set in the context
@@ -1531,13 +1543,17 @@ int removeExpire(redisDb *db, robj *key) {
  * to NULL. The 'when' parameter is the absolute unix time in milliseconds
  * after which the key will no longer be considered valid. */
 void setExpire(client *c, redisDb *db, robj *key, long long when) {
-    dictEntry *kde, *de;
-
-    /* Reuse the sds from the main dict in the expire dict */
-    kde = dictFind(db->dict,key->ptr);
+    int dict_index = getKVStoreIndexForKey(key->ptr);
+    dbKeyEntry *kde = NULL;
+    kvstoreHashtableFind(db->keys, dict_index, key->ptr, (void**)&kde);
     serverAssertWithInfo(NULL,key,kde != NULL);
-    de = dictAddOrFind(db->expires,dictGetKey(kde));
-    dictSetSignedIntegerVal(de,when);
+    dbExpireEntry *de = NULL;
+    if (!kvstoreHashtableFind(db->expires, dict_index, kde->key, (void**)&de)) {
+        de = zmalloc(sizeof(dbExpireEntry));
+        de->key = kde->key;
+        kvstoreHashtableAdd(db->expires, dict_index, de);
+    }
+    de->expire = when;
 
     int writable_slave = server.masterhost && server.repl_slave_ro == 0;
     if (c && writable_slave && !(c->flags & CLIENT_MASTER))
@@ -1547,16 +1563,12 @@ void setExpire(client *c, redisDb *db, robj *key, long long when) {
 /* Return the expire time of the specified key, or -1 if no expire
  * is associated with this key (i.e. the key is non volatile) */
 long long getExpire(redisDb *db, robj *key) {
-    dictEntry *de;
-
-    /* No expire? return ASAP */
-    if (dictSize(db->expires) == 0 ||
-       (de = dictFind(db->expires,key->ptr)) == NULL) return -1;
-
-    /* The entry was found in the expire dict, this means it should also
-     * be present in the main dict (safety check). */
-    serverAssertWithInfo(NULL,key,dictFind(db->dict,key->ptr) != NULL);
-    return dictGetSignedIntegerVal(de);
+    if (kvstoreSize(db->expires) == 0) return -1;
+    dbExpireEntry *de = NULL;
+    if (!kvstoreHashtableFind(db->expires, 0, key->ptr, (void**)&de)) return -1;
+    dbKeyEntry *tmp = NULL;
+    serverAssertWithInfo(NULL,key,kvstoreHashtableFind(db->keys, 0, key->ptr, (void**)&tmp));
+    return de->expire;
 }
 
 /* Delete the specified expired key and propagate expire. */

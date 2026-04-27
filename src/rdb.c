@@ -831,27 +831,24 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
     } else if (o->type == OBJ_SET) {
         /* Save a set value */
         if (o->encoding == OBJ_ENCODING_HT) {
-            dict *set = o->ptr;
-            dictIterator *di = dictGetIterator(set);
-            dictEntry *de;
-
-            if ((n = rdbSaveLen(rdb,dictSize(set))) == -1) {
-                dictReleaseIterator(di);
-                return -1;
-            }
+            hashtable *ht = o->ptr;
+            size_t ht_size = hashtableSize(ht);
+            if ((n = rdbSaveLen(rdb, ht_size)) == -1) return -1;
             nwritten += n;
 
-            while((de = dictNext(di)) != NULL) {
-                sds ele = dictGetKey(de);
+            hashtableIterator *hi = hashtableCreateIterator(ht, 0);
+            void *elem = NULL;
+            while(hashtableNext(hi, &elem)) {
+                sds ele = elem;
                 if ((n = rdbSaveRawString(rdb,(unsigned char*)ele,sdslen(ele)))
                     == -1)
                 {
-                    dictReleaseIterator(di);
+                    hashtableReleaseIterator(hi);
                     return -1;
                 }
                 nwritten += n;
             }
-            dictReleaseIterator(di);
+            hashtableReleaseIterator(hi);
         } else if (o->encoding == OBJ_ENCODING_INTSET) {
             size_t l = intsetBlobLen((intset*)o->ptr);
 
@@ -1253,9 +1250,9 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
     char *pname = (rdbflags & RDBFLAGS_AOF_PREAMBLE) ? "AOF rewrite" :  "RDB";
 
     redisDb *db = server.db + dbid;
-    dict *d = db->dict;
-    if (dictSize(d) == 0) return 0;
-    di = dictGetSafeIterator(d);
+    kvstore *d = db->keys;
+    if (kvstoreSize(d) == 0) return 0;
+    kvstoreIterator *kvs_it = kvstoreIteratorInit(d, HASHTABLE_ITER_SAFE);
 
     /* Write the SELECT DB opcode */
     if ((res = rdbSaveType(rdb,RDB_OPCODE_SELECTDB)) < 0) goto werr;
@@ -1265,8 +1262,8 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
 
     /* Write the RESIZE DB opcode. */
     uint64_t db_size, expires_size;
-    db_size = dictSize(db->dict);
-    expires_size = dictSize(db->expires);
+    db_size = kvstoreSize(db->keys);
+    expires_size = kvstoreSize(db->expires);
     if ((res = rdbSaveType(rdb,RDB_OPCODE_RESIZEDB)) < 0) goto werr;
     written += res;
     if ((res = rdbSaveLen(rdb,db_size)) < 0) goto werr;
@@ -1275,15 +1272,20 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
     written += res;
 
     /* Iterate this DB writing every entry */
-    while((de = dictNext(di)) != NULL) {
-        sds keystr = dictGetKey(de);
-        robj key, *o = dictGetVal(de);
+    dbKeyEntry *_kde = NULL;
+    while(kvstoreIteratorNext(kvs_it, (void**)&_kde)) {
+        sds keystr = _kde->key;
+        robj key, *o = _kde->val;
         long long expire;
         size_t rdb_bytes_before_key = rdb->processed_bytes;
 
+        incrRefCount(o);
         initStaticStringObject(key,keystr);
         expire = getExpire(db,&key);
-        if ((res = rdbSaveKeyValuePair(rdb, &key, o, expire, dbid)) < 0) goto werr;
+        if ((res = rdbSaveKeyValuePair(rdb, &key, o, expire, dbid)) < 0) {
+            decrRefCount(o);
+            goto werr;
+        }
         written += res;
 
         /* In fork child process, we can try to release memory back to the
@@ -1291,6 +1293,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
          * mechanism a hint about an estimated size of the object we stored. */
         size_t dump_size = rdb->processed_bytes - rdb_bytes_before_key;
         if (server.in_fork_child) dismissObject(o, dump_size);
+        decrRefCount(o);
 
         /* Update child info every 1 second (approximately).
          * in order to avoid calling mstime() on each iteration, we will
@@ -1304,11 +1307,11 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
         }
     }
 
-    dictReleaseIterator(di);
+    kvstoreIteratorRelease(kvs_it);
     return written;
 
 werr:
-    dictReleaseIterator(di);
+    kvstoreIteratorRelease(kvs_it);
     return -1;
 }
 
@@ -2980,8 +2983,8 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
                 goto eoferr;
             if ((expires_size = rdbLoadLen(rdb,NULL)) == RDB_LENERR)
                 goto eoferr;
-            dictExpand(db->dict,db_size);
-            dictExpand(db->expires,expires_size);
+            kvstoreHashtableExpand(db->keys, 0,db_size);
+            kvstoreHashtableExpand(db->expires, 0,expires_size);
             continue; /* Read next opcode. */
         } else if (type == RDB_OPCODE_AUX) {
             /* AUX: generic string-string fields. Use to add state to RDB

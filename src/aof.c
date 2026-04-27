@@ -2263,9 +2263,9 @@ int rewriteAppendOnlyFileRio(rio *aof) {
     for (j = 0; j < server.dbnum; j++) {
         char selectcmd[] = "*2\r\n$6\r\nSELECT\r\n";
         redisDb *db = server.db+j;
-        dict *d = db->dict;
-        if (dictSize(d) == 0) continue;
-        di = dictGetSafeIterator(d);
+        kvstore *d = db->keys;
+        if (kvstoreSize(d) == 0) continue;
+        kvstoreIterator *kvs_it = kvstoreIteratorInit(d, HASHTABLE_ITER_SAFE);
 
         /* SELECT the new DB */
         if (rioWrite(aof,selectcmd,sizeof(selectcmd)-1) == 0) goto werr;

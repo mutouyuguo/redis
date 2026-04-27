@@ -19,12 +19,12 @@ void lazyfreeFreeObject(void *args[]) {
  * database which was substituted with a fresh one in the main thread
  * when the database was logically deleted. */
 void lazyfreeFreeDatabase(void *args[]) {
-    dict *ht1 = (dict *) args[0];
-    dict *ht2 = (dict *) args[1];
+    kvstore *kvs1 = (kvstore *) args[0];
+    kvstore *kvs2 = (kvstore *) args[1];
 
-    size_t numkeys = dictSize(ht1);
-    dictRelease(ht1);
-    dictRelease(ht2);
+    size_t numkeys = kvstoreSize(kvs1);
+    kvstoreRelease(kvs1);
+    kvstoreRelease(kvs2);
     atomicDecr(lazyfree_objects,numkeys);
     atomicIncr(lazyfreed_objects,numkeys);
 }
@@ -174,11 +174,12 @@ void freeObjAsync(robj *key, robj *obj, int dbid) {
  * create a new empty set of hash tables and scheduling the old ones for
  * lazy freeing. */
 void emptyDbAsync(redisDb *db) {
-    dict *oldht1 = db->dict, *oldht2 = db->expires;
-    db->dict = dictCreate(&dbDictType);
-    db->expires = dictCreate(&dbExpiresDictType);
-    atomicIncr(lazyfree_objects,dictSize(oldht1));
-    bioCreateLazyFreeJob(lazyfreeFreeDatabase,2,oldht1,oldht2);
+    kvstore *oldkeys = db->keys, *oldexpires = db->expires;
+    int kvs_flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND | KVSTORE_FREE_EMPTY_HASHTABLES;
+    db->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, kvs_flags);
+    db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, kvs_flags);
+    atomicIncr(lazyfree_objects,kvstoreSize(oldkeys));
+    bioCreateLazyFreeJob(lazyfreeFreeDatabase,2,oldkeys,oldexpires);
 }
 
 /* Free the key tracking table.

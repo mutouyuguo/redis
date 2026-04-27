@@ -285,8 +285,8 @@ void computeDatasetDigest(unsigned char *final) {
     for (j = 0; j < server.dbnum; j++) {
         redisDb *db = server.db+j;
 
-        if (dictSize(db->dict) == 0) continue;
-        di = dictGetSafeIterator(db->dict);
+        if (kvstoreSize(db->keys) == 0) continue;
+        kvstoreIterator *kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
 
         /* hash the DB id, so the same dataset moved in a different
          * DB will lead to a different digest */
@@ -294,24 +294,23 @@ void computeDatasetDigest(unsigned char *final) {
         mixDigest(final,&aux,sizeof(aux));
 
         /* Iterate this DB writing every entry */
-        while((de = dictNext(di)) != NULL) {
-            sds key;
-            robj *keyobj, *o;
+        dbKeyEntry *_dig_entry = NULL;
+        while(kvstoreIteratorNext(kvs_it, (void**)&_dig_entry)) {
+            sds key = _dig_entry->key;
+            robj *keyobj, *o = _dig_entry->val;
 
             memset(digest,0,20); /* This key-val digest */
-            key = dictGetKey(de);
             keyobj = createStringObject(key,sdslen(key));
 
             mixDigest(digest,key,sdslen(key));
 
-            o = dictGetVal(de);
             xorObjectDigest(db,keyobj,digest,o);
 
             /* We can finally xor the key-val digest to the final digest */
             xorDigest(final,digest,20);
             decrRefCount(keyobj);
         }
-        dictReleaseIterator(di);
+        kvstoreIteratorRelease(kvs_it);
     }
 }
 
@@ -597,15 +596,15 @@ NULL
         server.cluster_drop_packet_filter = packet_type;
         addReply(c,shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr,"object") && c->argc == 3) {
-        dictEntry *de;
+        dbKeyEntry *_obj_de = NULL;
         robj *val;
         char *strenc;
 
-        if ((de = dictFind(c->db->dict,c->argv[2]->ptr)) == NULL) {
+        if (!kvstoreHashtableFind(c->db->keys, 0, c->argv[2]->ptr, (void**)&_obj_de)) {
             addReplyErrorObject(c,shared.nokeyerr);
             return;
         }
-        val = dictGetVal(de);
+        val = _obj_de->val;
         strenc = strEncoding(val->encoding);
 
         char extra[138] = {0};
@@ -649,16 +648,16 @@ NULL
             strenc, rdbSavedObjectLen(val, c->argv[2], c->db->id),
             val->lru, estimateObjectIdleTime(val)/1000, extra);
     } else if (!strcasecmp(c->argv[1]->ptr,"sdslen") && c->argc == 3) {
-        dictEntry *de;
+        dbKeyEntry *_sds_de = NULL;
         robj *val;
         sds key;
 
-        if ((de = dictFind(c->db->dict,c->argv[2]->ptr)) == NULL) {
+        if (!kvstoreHashtableFind(c->db->keys, 0, c->argv[2]->ptr, (void**)&_sds_de)) {
             addReplyErrorObject(c,shared.nokeyerr);
             return;
         }
-        val = dictGetVal(de);
-        key = dictGetKey(de);
+        val = _sds_de->val;
+        key = _sds_de->key;
 
         if (val->type != OBJ_STRING || !sdsEncodedObject(val)) {
             addReplyError(c,"Not an sds encoded string.");
@@ -709,7 +708,7 @@ NULL
         if (getPositiveLongFromObjectOrReply(c, c->argv[2], &keys, NULL) != C_OK)
             return;
 
-        dictExpand(c->db->dict,keys);
+        kvstoreHashtableExpand(c->db->keys, 0, keys);
         long valsize = 0;
         if ( c->argc == 5 && getPositiveLongFromObjectOrReply(c, c->argv[4], &valsize, NULL) != C_OK ) 
             return;
@@ -753,8 +752,8 @@ NULL
 
             /* We don't use lookupKey because a debug command should
              * work on logically expired keys */
-            dictEntry *de;
-            robj *o = ((de = dictFind(c->db->dict,c->argv[j]->ptr)) == NULL) ? NULL : dictGetVal(de);
+            dbKeyEntry *_dig_de = NULL;
+            robj *o = kvstoreHashtableFind(c->db->keys, 0, c->argv[j]->ptr, (void**)&_dig_de) ? _dig_de->val : NULL;
             if (o) xorObjectDigest(c->db,c->argv[j],digest,o);
 
             sds d = sdsempty();
@@ -895,11 +894,11 @@ NULL
         }
 
         stats = sdscatprintf(stats,"[Dictionary HT]\n");
-        dictGetStats(buf,sizeof(buf),server.db[dbid].dict);
+        kvstoreGetStats(server.db[dbid].keys, buf, sizeof(buf), 0);
         stats = sdscat(stats,buf);
 
         stats = sdscatprintf(stats,"[Expires HT]\n");
-        dictGetStats(buf,sizeof(buf),server.db[dbid].expires);
+        kvstoreGetStats(server.db[dbid].expires, buf, sizeof(buf), 0);
         stats = sdscat(stats,buf);
 
         addReplyVerbatim(c,stats,sdslen(stats),"txt");
@@ -1827,9 +1826,10 @@ void logCurrentClient(void) {
         dictEntry *de;
 
         key = getDecodedObject(cc->argv[1]);
-        de = dictFind(cc->db->dict, key->ptr);
-        if (de) {
-            val = dictGetVal(de);
+        dbKeyEntry *_sleep = NULL;
+        kvstoreHashtableFind(cc->db->keys, 0, key->ptr, (void**)&_sleep);
+        if (_sleep) {
+            val = _sleep->val;
             serverLog(LL_WARNING,"key '%s' found in DB containing the following object:", (char*)key->ptr);
             serverLogObjectDebugInfo(val);
         }
