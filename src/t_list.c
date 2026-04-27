@@ -247,7 +247,7 @@ void pushGenericCommand(client *c, int where, int xx) {
         lobj = createQuicklistObject();
         quicklistSetOptions(lobj->ptr, server.list_max_listpack_size,
                             server.list_compress_depth);
-        dbAdd(c->db,c->argv[1],lobj);
+        dbAdd(c->db,c->argv[1],&lobj);
     }
 
     for (j = 2; j < c->argc; j++) {
@@ -809,7 +809,7 @@ void lmoveHandlePush(client *c, robj *dstkey, robj *dstobj, robj *value,
         dstobj = createQuicklistObject();
         quicklistSetOptions(dstobj->ptr, server.list_max_listpack_size,
                             server.list_compress_depth);
-        dbAdd(c->db,dstkey,dstobj);
+        dbAdd(c->db,dstkey,&dstobj);
     }
     signalModifiedKey(c,c->db,dstkey);
     listTypePush(dstobj,value,where);

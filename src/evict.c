@@ -612,7 +612,7 @@ int performEvictions(void) {
                     if (pool[k].key == NULL) continue;
                     bestdbid = pool[k].dbid;
 
-                    dbKeyEntry *_ev = NULL;
+                    robj *_ev = NULL;
                     if (server.maxmemory_policy & MAXMEMORY_FLAG_ALLKEYS) {
                         kvstoreHashtableFind(server.db[bestdbid].keys, 0,
                             pool[k].key, (void**)&_ev);

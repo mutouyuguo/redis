@@ -693,12 +693,20 @@ static bucket *findBucket(hashtable *ht, uint64_t hash, const void *key, int *po
         }
         bucket *b = &ht->tables[table][bucket_idx];
         do {
+            for (int pos = 0; pos < numBucketPositions(b); pos++) {
+                if (b->presence & (1 << pos)) {
+                    serverLog(LL_WARNING, "  FB   pos=%d hash_byte=%02x h2=%02x \n",
+                              pos, b->hashes[pos], h2);
+                }
+            }
             /* Find candidate entries with presence flag set and matching h2 hash. */
             for (int pos = 0; pos < numBucketPositions(b); pos++) {
                 if (isPositionFilled(b, pos) && b->hashes[pos] == h2) {
                     /* It's a candidate. */
                     void *entry = b->entries[pos];
+                    if (entry == NULL) serverLog(LL_WARNING, "HT_FIND: NULL entry at pos=%d\n", pos);
                     const void *elem_key = entryGetKey(ht, entry);
+                    if (elem_key == NULL) serverLog(LL_WARNING, "HT_FIND: NULL elem_key at pos=%d\n", pos);
                     if (compareKeys(ht, key, elem_key) == 0) {
                         /* It's a match. */
                         assert(pos_in_bucket != NULL);
@@ -1269,6 +1277,9 @@ void dismissHashtable(hashtable *ht) {
 int hashtableFind(hashtable *ht, const void *key, void **found) {
     if (hashtableSize(ht) == 0) return 0;
     uint64_t hash = hashKey(ht, key);
+    size_t klen = sdslen((const sds)key);
+    serverLog(LL_WARNING, "HT_FIND: hash=%016llx keylen=%zu bucket_exp[0]=%d size=%zu\n",
+              (unsigned long long)hash, klen, ht->bucket_exp[0], hashtableSize(ht));
     int pos_in_bucket = 0;
     bucket *b = findBucket(ht, hash, key, &pos_in_bucket, NULL);
     if (b) {

@@ -1272,10 +1272,10 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, long *key_counter) {
     written += res;
 
     /* Iterate this DB writing every entry */
-    dbKeyEntry *_kde = NULL;
+    robj *_kde = NULL;
     while(kvstoreIteratorNext(kvs_it, (void**)&_kde)) {
-        sds keystr = _kde->key;
-        robj key, *o = _kde->val;
+        sds keystr = objectGetKey(_kde);
+        robj key, *o = _kde;
         long long expire;
         size_t rdb_bytes_before_key = rdb->processed_bytes;
 

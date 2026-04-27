@@ -294,10 +294,10 @@ void computeDatasetDigest(unsigned char *final) {
         mixDigest(final,&aux,sizeof(aux));
 
         /* Iterate this DB writing every entry */
-        dbKeyEntry *_dig_entry = NULL;
+        robj *_dig_entry = NULL;
         while(kvstoreIteratorNext(kvs_it, (void**)&_dig_entry)) {
-            sds key = _dig_entry->key;
-            robj *keyobj, *o = _dig_entry->val;
+            sds key = objectGetKey(_dig_entry);
+            robj *keyobj, *o = _dig_entry;
 
             memset(digest,0,20); /* This key-val digest */
             keyobj = createStringObject(key,sdslen(key));
@@ -596,7 +596,7 @@ NULL
         server.cluster_drop_packet_filter = packet_type;
         addReply(c,shared.ok);
     } else if (!strcasecmp(c->argv[1]->ptr,"object") && c->argc == 3) {
-        dbKeyEntry *_obj_de = NULL;
+        robj *_obj_de = NULL;
         robj *val;
         char *strenc;
 
@@ -604,7 +604,7 @@ NULL
             addReplyErrorObject(c,shared.nokeyerr);
             return;
         }
-        val = _obj_de->val;
+        val = _obj_de;
         strenc = strEncoding(val->encoding);
 
         char extra[138] = {0};
@@ -648,7 +648,7 @@ NULL
             strenc, rdbSavedObjectLen(val, c->argv[2], c->db->id),
             val->lru, estimateObjectIdleTime(val)/1000, extra);
     } else if (!strcasecmp(c->argv[1]->ptr,"sdslen") && c->argc == 3) {
-        dbKeyEntry *_sds_de = NULL;
+        robj *_sds_de = NULL;
         robj *val;
         sds key;
 
@@ -656,8 +656,8 @@ NULL
             addReplyErrorObject(c,shared.nokeyerr);
             return;
         }
-        val = _sds_de->val;
-        key = _sds_de->key;
+        val = _sds_de;
+        key = objectGetKey(_sds_de);
 
         if (val->type != OBJ_STRING || !sdsEncodedObject(val)) {
             addReplyError(c,"Not an sds encoded string.");
@@ -729,7 +729,7 @@ NULL
                 val = createStringObject(NULL,valsize);
                 memcpy(val->ptr, buf, valsize<=buflen? valsize: buflen);
             }
-            dbAdd(c->db,key,val);
+            dbAdd(c->db,key,&val);
             signalModifiedKey(c,c->db,key);
             decrRefCount(key);
         }
@@ -752,8 +752,8 @@ NULL
 
             /* We don't use lookupKey because a debug command should
              * work on logically expired keys */
-            dbKeyEntry *_dig_de = NULL;
-            robj *o = kvstoreHashtableFind(c->db->keys, 0, c->argv[j]->ptr, (void**)&_dig_de) ? _dig_de->val : NULL;
+            robj *_dig_de = NULL;
+            robj *o = kvstoreHashtableFind(c->db->keys, 0, c->argv[j]->ptr, (void**)&_dig_de) ? _dig_de : NULL;
             if (o) xorObjectDigest(c->db,c->argv[j],digest,o);
 
             sds d = sdsempty();
@@ -1826,10 +1826,10 @@ void logCurrentClient(void) {
         dictEntry *de;
 
         key = getDecodedObject(cc->argv[1]);
-        dbKeyEntry *_sleep = NULL;
+        robj *_sleep = NULL;
         kvstoreHashtableFind(cc->db->keys, 0, key->ptr, (void**)&_sleep);
         if (_sleep) {
-            val = _sleep->val;
+            val = _sleep;
             serverLog(LL_WARNING,"key '%s' found in DB containing the following object:", (char*)key->ptr);
             serverLogObjectDebugInfo(val);
         }

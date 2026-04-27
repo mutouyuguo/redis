@@ -57,6 +57,17 @@ robj *createObject(int type, void *ptr) {
     return o;
 }
 
+void initObjectLRUOrLFU(robj *o) {
+    if (o->refcount == OBJ_SHARED_REFCOUNT) return;
+    /* Set the LRU to the current lruclock (minutes resolution), or
+     * alternatively the LFU counter. */
+    if (server.maxmemory_policy & MAXMEMORY_FLAG_LFU) {
+        o->lru = (LFUGetTimeInMinutes() << 8) | LFU_INIT_VAL;
+    } else {
+        o->lru = LRU_CLOCK();
+    }
+}
+
 /* Set a special refcount in the object to make it "shared":
  * incrRefCount and decrRefCount() will test for this special refcount
  * and will not touch the object. This way it is free to access shared
@@ -118,6 +129,7 @@ robj *createEmbeddedStringObject(const char *ptr, size_t len) {
  * The current limit of 44 is chosen so that the biggest string object
  * we allocate as EMBSTR will still fit into the 64 byte arena of jemalloc. */
 #define OBJ_ENCODING_EMBSTR_SIZE_LIMIT 44
+#define KEY_SIZE_TO_INCLUDE_EXPIRE_THRESHOLD 128
 robj *createStringObject(const char *ptr, size_t len) {
     if (len <= OBJ_ENCODING_EMBSTR_SIZE_LIMIT)
         return createEmbeddedStringObject(ptr,len);
@@ -941,6 +953,231 @@ char *strEncoding(int encoding) {
 }
 
 /* =========================== Memory introspection ========================= */
+/* Create an object with an embedded key (and optional expire).
+ *
+ * For objects with embedded key, the key sds data is stored after
+ * the robj struct (and after the expire field if present). This avoids
+ * a separate wrapper struct and saves memory.
+ *
+ * The key data layout: [robj header] [expire (8B, optional)] [sds_hdr_size (1B)] [sds header + data]
+ */
+robj *createObjectWithKeyAndExpire(int type, void *ptr, const sds key, long long expire) {
+    int has_embkey = key != NULL;
+    int has_expire = (expire != -1 ||
+                      (has_embkey && sdslen(key) >= KEY_SIZE_TO_INCLUDE_EXPIRE_THRESHOLD));
+    size_t key_sds_len = has_embkey ? sdslen(key) : 0;
+    char key_sds_type = has_embkey ? sdsReqType(key_sds_len) : 0;
+    size_t key_sds_size = has_embkey ? sdsReqSize(key_sds_len, key_sds_type) : 0;
+    size_t min_size = sizeof(robj);
+    if (has_expire) {
+        min_size += sizeof(long long);
+    }
+    if (has_embkey) {
+        /* Size of embedded key, incl. 1 byte for prefixed sds hdr size. */
+        min_size += 1 + key_sds_size;
+    }
+    /* Allocate and set the declared fields. */
+    size_t bufsize = 0;
+    robj *o = zmalloc_usable(min_size, &bufsize);
+    o->type = type;
+    o->encoding = OBJ_ENCODING_RAW;
+    o->ptr = ptr;
+    o->refcount = 1;
+    o->lru = 0;
+    o->hasembkey = has_embkey;
+
+    /* If the allocation has enough space for an expire field, add it even if we
+     * don'''t need it now. Then we don'''t need to realloc if it'''s needed later. */
+    if (has_embkey && !has_expire && bufsize >= min_size + sizeof(long long)) {
+        has_expire = 1;
+        min_size += sizeof(long long);
+    }
+    o->hasexpire = has_expire;
+
+    /* The memory after the struct where we embedded data. */
+    char *data = (void *)(o + 1);
+
+    /* Set the expire field. */
+    if (o->hasexpire) {
+        *(long long *)data = expire;
+        data += sizeof(long long);
+    }
+
+    /* Copy embedded key. */
+    if (o->hasembkey) {
+        *data++ = sdsHdrSize(key_sds_type);
+        sdswrite(data, key_sds_size, key_sds_type, key, key_sds_len);
+    }
+
+    return o;
+}
+
+/* Extract the embedded key from an object that has hasembkey set.
+ * Returns NULL if the key is not embedded. */
+sds objectGetKey(const robj *val) {
+    unsigned char *data = (void *)(val + 1);
+    if (val->hasexpire) {
+        /* Skip expire field */
+        data += sizeof(long long);
+    }
+    if (val->hasembkey) {
+        uint8_t hdr_size = *(uint8_t *)data;
+        data += 1 + hdr_size;
+        return (sds)data;
+    }
+    return NULL;
+}
+
+/* Get the expire value from an object that has hasexpire set.
+ * Returns -1 if the object does not have an expire field. */
+long long objectGetExpire(const robj *val) {
+    unsigned char *data = (void *)(val + 1);
+    if (val->hasexpire) {
+        return *(long long *)data;
+    } else {
+        return -1;
+    }
+}
+
+/* Set the expire field on an object. This may reallocate the object if it
+ * doesn'''t have room for an expire field. Returns the (possibly new) object
+ * with hasexpire set. The old reference is decremented.
+ *
+ * Use the returned object instead of '''val''' after calling this function. */
+robj *objectSetExpire(robj *val, long long expire) {
+    if (val->hasexpire) {
+        /* Update existing expire field. */
+        unsigned char *data = (void *)(val + 1);
+        *(long long *)data = expire;
+        return val;
+    } else if (expire == -1) {
+        return val;
+    } else {
+        return objectSetKeyAndExpire(val, objectGetKey(val), expire);
+    }
+}
+
+/* Set (or replace) the embedded key and expire in an object.
+ * This may reallocate the object. Returns the (possibly new) object.
+ * The old reference is decremented (it may be freed).
+ *
+ * Use the returned object instead of '''val''' after calling this function.
+ * The '''key''' is copied into the new allocation. */
+robj *objectSetKeyAndExpire(robj *val, sds key, long long expire) {
+    if (val->type == OBJ_STRING && val->encoding == OBJ_ENCODING_EMBSTR) {
+        robj *new = createStringObjectWithKeyAndExpire(val->ptr, sdslen(val->ptr), key, expire);
+        new->lru = val->lru;
+        decrRefCount(val);
+        return new;
+    }
+
+    /* Create a new object with embedded key. Reuse ptr if possible. */
+    void *ptr;
+    if (val->refcount == 1) {
+        /* Reuse the ptr. There are no other references to val. */
+        ptr = val->ptr;
+        val->ptr = NULL;
+    } else if (val->type == OBJ_STRING && val->encoding == OBJ_ENCODING_INT) {
+        /* The pointer is not allocated memory. We can just copy the pointer. */
+        ptr = val->ptr;
+    } else if (val->type == OBJ_STRING && val->encoding == OBJ_ENCODING_RAW) {
+        /* Dup the string. */
+        ptr = sdsdup(val->ptr);
+    } else {
+        /* Non-string type with multiple references.
+         * We need to keep the data alive. IncrRef the old val to ensure
+         * it outlives the caller's reference, then steal the ptr. */
+        incrRefCount(val);
+        ptr = val->ptr;
+        val->ptr = NULL;
+        decrRefCount(val);
+    }
+    robj *new = createObjectWithKeyAndExpire(val->type, ptr, key, expire);
+    new->encoding = val->encoding;
+    new->lru = val->lru;
+    decrRefCount(val);
+    return new;
+}
+
+/* Create an EMBSTR string object with embedded key and expire.
+ * The value data is also embedded in the same allocation (EMBSTR encoding). */
+static robj *createEmbeddedStringObjectWithKeyAndExpire(const char *val_ptr,
+                                                        size_t val_len,
+                                                        const sds key,
+                                                        long long expire) {
+    /* Calculate sizes */
+    int has_embkey = (key != NULL);
+    size_t key_sds_len = has_embkey ? sdslen(key) : 0;
+    char key_sds_type = has_embkey ? sdsReqType(key_sds_len) : 0;
+    size_t key_sds_size = has_embkey ? sdsReqSize(key_sds_len, key_sds_type) : 0;
+    size_t val_sds_size = sdsReqSize(val_len, SDS_TYPE_8);
+    size_t min_size = sizeof(robj) + val_sds_size;
+    if (expire != -1) {
+        min_size += sizeof(long long);
+    }
+    if (has_embkey) {
+        /* Size of embedded key, incl. 1 byte for prefixed sds hdr size. */
+        min_size += 1 + key_sds_size;
+    }
+
+    /* Allocate and set the declared fields. */
+    size_t bufsize = 0;
+    robj *o = zmalloc_usable(min_size, &bufsize);
+    o->type = OBJ_STRING;
+    o->encoding = OBJ_ENCODING_EMBSTR;
+    o->refcount = 1;
+    o->lru = 0;
+    o->hasexpire = (expire != -1);
+    o->hasembkey = has_embkey;
+
+    /* If the allocation has enough space for an expire field, add it even if we
+     * don'''t need it now. Then we don'''t need to realloc if it'''s needed later. */
+    if (!o->hasexpire && bufsize >= min_size + sizeof(long long)) {
+        o->hasexpire = 1;
+        min_size += sizeof(long long);
+    }
+
+    /* The memory after the struct where we embedded data. */
+    char *data = (void *)(o + 1);
+
+    /* Set the expire field. */
+    if (o->hasexpire) {
+        *(long long *)data = expire;
+        data += sizeof(long long);
+    }
+
+    /* Copy embedded key. */
+    if (o->hasembkey) {
+        *data++ = sdsHdrSize(key_sds_type);
+        sdswrite(data, key_sds_size, key_sds_type, key, key_sds_len);
+        data += key_sds_size;
+    }
+
+    /* Copy embedded value (EMBSTR) always as SDS TYPE 8. Account for unused
+     * memory in the SDS alloc field. */
+    size_t remaining_size = bufsize - (data - (char *)(void *)o);
+    o->ptr = sdswrite(data, remaining_size, SDS_TYPE_8, val_ptr, val_len);
+
+    return o;
+}
+
+/* Create a string object with embedded key and expire.
+ * Uses EMBSTR encoding if everything fits in 64 bytes, RAW otherwise. */
+robj *createStringObjectWithKeyAndExpire(const char *ptr, size_t len, const sds key, long long expire) {
+    /* When to embed? Embed when the sum is up to 64 bytes. There may be better
+     * heuristics, e.g. we can look at the jemalloc sizes (16-byte intervals up
+     * to 128 bytes). */
+    size_t size = sizeof(robj);
+    size += (key != NULL) * (sdslen(key) + 3); /* hdr size (1) + hdr (1) + nullterm (1) */
+    size += (expire != -1) * sizeof(long long);
+    size += 4 + len; /* embstr header (3) + nullterm (1) */
+    if (size <= 64) {
+        return createEmbeddedStringObjectWithKeyAndExpire(ptr, len, key, expire);
+    } else {
+        return createObjectWithKeyAndExpire(OBJ_STRING, sdsnewlen(ptr, len), key, expire);
+    }
+}
+
 
 
 /* This is a helper function with the goal of estimating the memory
@@ -1221,13 +1458,13 @@ struct redisMemOverhead *getMemoryOverheadData(void) {
         mh->db = zrealloc(mh->db,sizeof(mh->db[0])*(mh->num_dbs+1));
         mh->db[mh->num_dbs].dbid = j;
 
-        mem = kvstoreSize(db->keys) * sizeof(dictEntry) +
+        mem = kvstoreSize(db->keys) * sizeof(robj) +
               kvstoreBuckets(db->keys) * sizeof(dictEntry*) +
               kvstoreSize(db->keys) * sizeof(robj);
         mh->db[mh->num_dbs].overhead_ht_main = mem;
         mem_total+=mem;
 
-        mem = kvstoreSize(db->expires) * sizeof(dictEntry) +
+        mem = kvstoreSize(db->expires) * sizeof(robj) +
               kvstoreBuckets(db->expires) * sizeof(dictEntry*);
         mh->db[mh->num_dbs].overhead_ht_expires = mem;
         mem_total+=mem;
@@ -1520,14 +1757,14 @@ NULL
                 return;
             }
         }
-        dbKeyEntry *_entry = NULL;
+        robj *_entry = NULL;
         if (!kvstoreHashtableFind(c->db->keys, 0, c->argv[2]->ptr, (void**)&_entry)) {
             addReplyNull(c);
             return;
         }
-        size_t usage = objectComputeSize(c->argv[2],_entry->val,samples,c->db->id);
+        size_t usage = objectComputeSize(c->argv[2],_entry,samples,c->db->id);
         usage += 0;
-        usage += sizeof(dictEntry);
+        usage += sizeof(robj);
         usage += 0;
         addReplyLongLong(c,usage);
     } else if (!strcasecmp(c->argv[1]->ptr,"stats") && c->argc == 2) {

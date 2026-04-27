@@ -559,8 +559,18 @@ dictType sdsHashDictType = {
 int hashtableSdsKeyCompare(const void *key1, const void *key2) {
     const sds s1 = (const sds)key1, s2 = (const sds)key2;
     size_t l1 = sdslen(s1), l2 = sdslen(s2);
-    if (l1 != l2) return 1;
-    return memcmp(s1, s2, l1);
+    if (l1 != l2) {
+        serverLog(LL_WARNING, "hashtableSdsKeyCompare LEN MISMATCH: %zu vs %zu", l1, l2);
+        serverLog(LL_WARNING, "  buf1: %p %02x %02x %02x %02x..., buf2: %p %02x %02x %02x %02x...",
+                  (void*)s1, (unsigned char)s1[0], (unsigned char)s1[1], (unsigned char)s1[2], (unsigned char)s1[3],
+                  (void*)s2, (unsigned char)s2[0], (unsigned char)s2[1], (unsigned char)s2[2], (unsigned char)s2[3]);
+        return 1;
+    }
+    if (memcmp(s1, s2, l1) != 0) {
+        serverLog(LL_WARNING, "hashtableSdsKeyCompare DATA MISMATCH (len=%zu)", l1);
+        return 1;
+    }
+    return 0;
 }
 
 void hashtableDictSdsDestructor(void *val) {
@@ -607,15 +617,17 @@ int hashtableResizeAllowed(size_t moremem, double usedRatio) {
     return usedRatio < REDIS_HT_MINFILL;
 }
 
-const void *dbKeyEntryGetKey(const void *entry) {
-    return ((const dbKeyEntry *)entry)->key;
+/* For kvstoreKeysHashtableType: entry is robj*, key extracted via objectGetKey */
+const void *hashtableObjectGetKey(const void *entry) {
+    return objectGetKey((const robj *)entry);
 }
-void dbKeyEntryDestructor(void *entry) {
-    dbKeyEntry *e = (dbKeyEntry *)entry;
-    sdsfree(e->key);
-    if (e->val) decrRefCount(e->val);
-    zfree(e);
+
+void hashtableObjectDestructor(void *entry) {
+    if (entry == NULL) return; /* Lazy freeing may set value to NULL */
+    decrRefCount((robj *)entry);
 }
+
+/* dbExpireEntryGetKey — expire entries still use wrapper */
 const void *dbExpireEntryGetKey(const void *entry) {
     return ((const dbExpireEntry *)entry)->key;
 }
@@ -623,10 +635,10 @@ void dbExpireEntryDestructor(void *entry) {
     zfree(entry);
 }
 hashtableType kvstoreKeysHashtableType = {
-    .entryGetKey = dbKeyEntryGetKey,
+    .entryGetKey = hashtableObjectGetKey,
     .hashFunction = dictSdsHash,
     .keyCompare = hashtableSdsKeyCompare,
-    .entryDestructor = dbKeyEntryDestructor,
+    .entryDestructor = hashtableObjectDestructor,
     .resizeAllowed = hashtableResizeAllowed,
     .rehashingStarted = kvstoreHashtableRehashingStarted,
     .rehashingCompleted = kvstoreHashtableRehashingCompleted,

@@ -310,7 +310,7 @@ void saddCommand(client *c) {
     
     if (set == NULL) {
         set = setTypeCreate(c->argv[2]->ptr);
-        dbAdd(c->db,c->argv[1],set);
+        dbAdd(c->db,c->argv[1],&set);
     }
 
     for (j = 2; j < c->argc; j++) {
@@ -392,7 +392,7 @@ void smoveCommand(client *c) {
     /* Create the destination set when it doesn't exist */
     if (!dstset) {
         dstset = setTypeCreate(ele->ptr);
-        dbAdd(c->db,c->argv[2],dstset);
+        dbAdd(c->db,c->argv[2],&dstset);
     }
 
     signalModifiedKey(c,c->db,c->argv[1]);
@@ -585,7 +585,7 @@ void spopWithCountCommand(client *c) {
         setTypeReleaseIterator(si);
 
         /* Assign the new set as the key value. */
-        (void)dbOverwrite(c->db,c->argv[1],newset);
+        (void)dbOverwrite(c->db,c->argv[1],&newset);
     }
 
     /* Don't propagate the command itself even if we incremented the
@@ -988,7 +988,7 @@ void sinterGenericCommand(client *c, robj **setkeys,
         /* Store the resulting set into the target, if the intersection
          * is not an empty set. */
         if (setTypeSize(dstset) > 0) {
-            setKey(c,c->db,dstkey,dstset,0);
+            setKey(c,c->db,dstkey,&dstset,0);
             addReplyLongLong(c,setTypeSize(dstset));
             notifyKeyspaceEvent(NOTIFY_SET,"sinterstore",
                 dstkey,c->db->id);
@@ -1196,7 +1196,7 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum,
         /* If we have a target key where to store the resulting set
          * create this key with the result set inside */
         if (setTypeSize(dstset) > 0) {
-            setKey(c,c->db,dstkey,dstset,0);
+            setKey(c,c->db,dstkey,&dstset,0);
             addReplyLongLong(c,setTypeSize(dstset));
             notifyKeyspaceEvent(NOTIFY_SET,
                 op == SET_OP_UNION ? "sunionstore" : "sdiffstore",

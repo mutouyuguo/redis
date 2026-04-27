@@ -1031,7 +1031,7 @@ int defragLaterStep(redisDb *db, long long endtime) {
         }
 
         /* each time we enter this function we need to fetch the key from the dict again (if it still exists) */
-        dbKeyEntry *de = NULL; kvstoreHashtableFind(db->keys, 0, defrag_later_current_key, (void**)&de);
+        robj *de = NULL; kvstoreHashtableFind(db->keys, 0, defrag_later_current_key, (void**)&de);
         key_defragged = server.stat_active_defrag_hits;
         do {
             int quit = 0;

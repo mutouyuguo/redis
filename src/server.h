@@ -3149,15 +3149,15 @@ int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle,
 #define LOOKUP_WRITE (1<<3)    /* Delete expired keys even in replicas. */
 #define LOOKUP_NOEXPIRE (1<<4) /* Avoid deleting lazy expired keys. */
 
-void dbAdd(redisDb *db, robj *key, robj *val);
+void dbAdd(redisDb *db, robj *key, robj **valref);
 int dbAddRDBLoad(redisDb *db, sds key, robj *val);
-void dbOverwrite(redisDb *db, robj *key, robj *val);
+void dbOverwrite(redisDb *db, robj *key, robj **valref);
 
 #define SETKEY_KEEPTTL 1
 #define SETKEY_NO_SIGNAL 2
 #define SETKEY_ALREADY_EXIST 4
 #define SETKEY_DOESNT_EXIST 8
-void setKey(client *c, redisDb *db, robj *key, robj *val, int flags);
+void setKey(client *c, redisDb *db, robj *key, robj **valref, int flags);
 robj *dbRandomKey(redisDb *db);
 int dbSyncDelete(redisDb *db, robj *key);
 int dbDelete(redisDb *db, robj *key);
@@ -3632,3 +3632,4 @@ int iAmMaster(void);
 #define STRINGIFY(x) STRINGIFY_(x)
 
 #endif
+void initObjectLRUOrLFU(robj *o);
