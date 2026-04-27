@@ -2366,8 +2366,7 @@ extern int io_threads_op;
 typedef struct dbKeyEntry {
     sds key;
     robj *val;
-    struct dbKeyEntry *next_in_slot;
-    struct dbKeyEntry *prev_in_slot;
+    /* slot pointers removed — not needed for non-cluster mode */
 } dbKeyEntry;
 typedef struct {
     sds key;
